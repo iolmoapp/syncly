@@ -83,6 +83,18 @@ export type SupportedLoginProviderId = (typeof SUPPORTED_LOGIN_PROVIDERS)[number
 export const HOME_PATH_TOKEN = "__SYNCLY_HOME__";
 export const PASEO_HOME_TOKEN = "__SYNCLY_PASEO_HOME__";
 
+const SAFE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+
+/** Single-segment ID validator; rejects dot segments, traversal sequences, and path separators. */
+export function isSafeId(value: string): boolean {
+  if (!value || value.length > 120) return false;
+  if (!SAFE_ID_PATTERN.test(value)) return false;
+  if (value === "." || value === ".." || value.includes("..") || value.endsWith(".")) {
+    return false;
+  }
+  return true;
+}
+
 /** Safe path validation for archived files (prevents path traversal on target host). */
 export function isSafeRelativePath(relPath: string): boolean {
   if (!relPath || relPath.length > 512) return false;

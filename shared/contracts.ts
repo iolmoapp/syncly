@@ -1,7 +1,7 @@
 import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { DEVICE_SETTINGS_SECTION_IDS } from "./device-settings.ts";
-import { HOST_SETTINGS_SECTION_IDS } from "./host-settings.ts";
+import { HOST_SETTINGS_SECTION_IDS, isSafeId } from "./host-settings.ts";
 
 export const synclySettingsSchema = z.object({
   syncSessionInputs: z.boolean().default(true),
@@ -375,8 +375,14 @@ export const syncStreamSub = defineSubscription({
 
 export const hostSettingsSectionSchema = z.enum(HOST_SETTINGS_SECTION_IDS);
 
+const safeIdSchema = z
+  .string()
+  .min(1)
+  .max(120)
+  .refine(isSafeId, "Must be a single safe identifier without dot segments or path separators.");
+
 export const hostPluginDescriptorSchema = z.object({
-  id: z.string().min(1),
+  id: safeIdSchema,
   name: z.string().optional(),
   enabled: z.boolean(),
   required: z.boolean(),
@@ -473,7 +479,7 @@ export const exportHostBundleRpc = defineRpc({
 export const exportHostPluginArchiveRpc = defineRpc({
   name: "syncly.host.export_plugin_archive",
   input: z.object({
-    pluginId: z.string().min(1),
+    pluginId: safeIdSchema,
   }),
   output: z.object({
     pluginId: z.string(),
@@ -488,8 +494,8 @@ export const exportHostPluginArchiveRpc = defineRpc({
 export const uploadHostPluginArchiveRpc = defineRpc({
   name: "syncly.host.upload_plugin_archive",
   input: z.object({
-    transferId: z.string().min(1).max(120),
-    pluginId: z.string().min(1).max(120),
+    transferId: safeIdSchema,
+    pluginId: safeIdSchema,
     gzipBase64: z.string().min(1),
   }),
   output: z.object({
@@ -503,7 +509,7 @@ export const uploadHostPluginArchiveRpc = defineRpc({
 export const importHostBundleRpc = defineRpc({
   name: "syncly.host.import_bundle",
   input: z.object({
-    transferId: z.string().min(1).max(120),
+    transferId: safeIdSchema,
     bundle: hostExportBundleSchema,
     uninstallExtraPlugins: z.boolean().default(true),
     overwriteLocalPlugins: z.boolean().default(true),

@@ -3,7 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { HOST_SETTINGS_SECTION_IDS } from "../shared/host-settings.ts";
+import zlib from "node:zlib";
+import {
+  exportHostPluginArchiveRpc,
+  hostPluginDescriptorSchema,
+  importHostBundleRpc,
+  uploadHostPluginArchiveRpc,
+} from "../shared/contracts.ts";
+import { HOST_SETTINGS_SECTION_IDS, isSafeId } from "../shared/host-settings.ts";
 import {
   type ExecRunner,
   type HostTransferEnv,
@@ -512,6 +519,168 @@ test("host-transfer: macOS source -> Linux target copies all 6 logins, MCPs, ski
       fs.existsSync(path.join(dstPaseo, "plugin-data", "antigravitly", "gateway", "gateway.log")),
       false,
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("host-transfer: rejects dot segments and traversal IDs across RPC schemas, staging, import, and cleanup", async () => {
+  const maliciousIds = [".", "..", "...", ".hidden", "foo.", "a..b", "../escape", "a/b", "a\\b", ""];
+
+  for (const badId of maliciousIds) {
+    assert.equal(isSafeId(badId), false, `isSafeId should reject ${JSON.stringify(badId)}`);
+    assert.equal(exportHostPluginArchiveRpc.input.safeParse({ pluginId: badId }).success, false);
+    assert.equal(
+      uploadHostPluginArchiveRpc.input.safeParse({
+        transferId: badId,
+        pluginId: "valid-plugin",
+        gzipBase64: "e30=",
+      }).success,
+      false,
+    );
+    assert.equal(
+      uploadHostPluginArchiveRpc.input.safeParse({
+        transferId: "valid_transfer",
+        pluginId: badId,
+        gzipBase64: "e30=",
+      }).success,
+      false,
+    );
+    assert.equal(
+      hostPluginDescriptorSchema.safeParse({
+        id: badId,
+        enabled: true,
+        required: false,
+        sourceKind: "directory",
+        installSpec: "/tmp/p",
+      }).success,
+      false,
+    );
+    assert.equal(
+      importHostBundleRpc.input.safeParse({
+        transferId: badId,
+        bundle: {
+          schemaVersion: 1,
+          exportedAt: Date.now(),
+          sourceServerId: "srv",
+          sourceHostname: "host",
+          sourcePlatform: "darwin",
+          sections: ["plugins"],
+          detectedLogins: [],
+          warnings: [],
+        },
+      }).success,
+      false,
+    );
+  }
+
+  for (const goodId of ["hostcopy_m1_abc", "attachly", "my-plugin_1.0", "a"]) {
+    assert.equal(isSafeId(goodId), true, `isSafeId should accept ${JSON.stringify(goodId)}`);
+  }
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "syncly-host-transfer-sec-"));
+  const homeDir = path.join(root, "home");
+  const paseoHome = path.join(homeDir, ".paseo");
+  const synclyDataDir = path.join(paseoHome, "plugin-data", "syncly");
+  const stagingBase = path.join(synclyDataDir, "staging");
+  const syncedPluginsBase = path.join(synclyDataDir, "synced-plugins");
+  const synclySentinel = path.join(synclyDataDir, "state.json");
+  const stagingSentinel = path.join(stagingBase, "other-transfer", "keep.txt");
+  const syncedSentinel = path.join(syncedPluginsBase, "keep-plugin", "index.js");
+
+  writeFile(synclySentinel, '{"keep":true}');
+  writeFile(stagingSentinel, "do-not-delete");
+  writeFile(syncedSentinel, "export default 1;");
+
+  const env: HostTransferEnv = {
+    serverId: "srv_sec",
+    hostname: "sec-host",
+    platform: "linux",
+    arch: "x64",
+    homeDir,
+    paseoHome,
+    exec: async () => ({ stdout: "[]", stderr: "", exitCode: 0 }),
+  };
+
+  const validGz = zlib
+    .gzipSync(Buffer.from(JSON.stringify({ pluginId: "ok", files: [] }), "utf8"))
+    .toString("base64");
+
+  try {
+    for (const badId of [".", "..", "a..b", "../x"]) {
+      assert.throws(() =>
+        stageUploadedPluginArchive(env, {
+          transferId: badId,
+          pluginId: "ok",
+          gzipBase64: validGz,
+        }),
+      );
+      assert.throws(() =>
+        stageUploadedPluginArchive(env, {
+          transferId: "ok_transfer",
+          pluginId: badId,
+          gzipBase64: validGz,
+        }),
+      );
+      await assert.rejects(() =>
+        importHostBundle(env, {
+          transferId: badId,
+          bundle: {
+            schemaVersion: 1,
+            exportedAt: Date.now(),
+            sourceServerId: "srv",
+            sourceHostname: "host",
+            sourcePlatform: "darwin",
+            sections: ["plugins"],
+            plugins: [],
+            detectedLogins: [],
+            warnings: [],
+          },
+          uninstallExtraPlugins: false,
+          overwriteLocalPlugins: true,
+          dryRun: false,
+        }),
+      );
+
+      const exp = await exportLocalPluginArchive(env, badId);
+      assert.equal(exp.found, false);
+    }
+
+    // Even if a caller bypasses Zod and passes a malformed plugin ID inside bundle.plugins,
+    // importHostBundle must reject it and leave staging/synced-plugins untouched.
+    const badPluginRes = await importHostBundle(env, {
+      transferId: "safe_transfer_1",
+      bundle: {
+        schemaVersion: 1,
+        exportedAt: Date.now(),
+        sourceServerId: "srv",
+        sourceHostname: "host",
+        sourcePlatform: "darwin",
+        sections: ["plugins"],
+        plugins: [
+          {
+            id: "..",
+            enabled: true,
+            required: false,
+            sourceKind: "directory",
+            installSpec: "/tmp/evil",
+            hasLocalArchive: true,
+          },
+        ],
+        detectedLogins: [],
+        warnings: [],
+      },
+      uninstallExtraPlugins: false,
+      overwriteLocalPlugins: true,
+      dryRun: false,
+    });
+    assert.equal(badPluginRes.ok, false);
+    assert.equal(badPluginRes.pluginsFailed.some((p) => p.id === ".."), true);
+
+    // Every sentinel file outside the targeted child directory must survive intact.
+    assert.equal(fs.readFileSync(synclySentinel, "utf8"), '{"keep":true}');
+    assert.equal(fs.readFileSync(stagingSentinel, "utf8"), "do-not-delete");
+    assert.equal(fs.readFileSync(syncedSentinel, "utf8"), "export default 1;");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

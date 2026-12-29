@@ -16,6 +16,7 @@ import {
   SUPPORTED_LOGIN_PROVIDERS,
   detokenizeHomePaths,
   extractPortablePaseoConfig,
+  isSafeId,
   isSafeRelativePath,
   mergePortablePaseoConfig,
   rewriteJsonStrings,
@@ -29,7 +30,47 @@ const MAX_SKILLS_TOTAL_BYTES = 25 * 1024 * 1024; // 25 MB cap for skill director
 const MAX_PLUGIN_ARCHIVE_FILE_BYTES = 5 * 1024 * 1024; // 5 MB per file in local plugin archive
 const MAX_PLUGIN_ARCHIVE_TOTAL_BYTES = 30 * 1024 * 1024; // 30 MB raw source cap per local plugin
 
-const SAFE_ID_REGEX = /^[a-zA-Z0-9._-]+$/;
+function isStrictChildPath(parentDir: string, candidatePath: string): boolean {
+  const resolvedParent = path.resolve(parentDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  const rel = path.relative(resolvedParent, resolvedCandidate);
+  return (
+    rel.length > 0 &&
+    rel !== "." &&
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  );
+}
+
+function resolveSafeChildDir(parentDir: string, segment: string, label: string): string {
+  if (!isSafeId(segment)) {
+    throw new Error(`Invalid ${label}.`);
+  }
+  const resolvedParent = path.resolve(parentDir);
+  const child = path.resolve(resolvedParent, segment);
+  if (!isStrictChildPath(resolvedParent, child)) {
+    throw new Error(`Resolved ${label} escapes its parent directory.`);
+  }
+  return child;
+}
+
+function safeRemoveDirWithin(parentDir: string, targetDir: string): void {
+  const resolvedParent = path.resolve(parentDir);
+  const resolvedTarget = path.resolve(targetDir);
+  if (!isStrictChildPath(resolvedParent, resolvedTarget)) {
+    throw new Error("Refusing to remove directory outside its intended parent.");
+  }
+  if (!fs.existsSync(resolvedTarget)) return;
+  if (fs.existsSync(resolvedParent)) {
+    const realParent = fs.realpathSync(resolvedParent);
+    const realTargetParent = fs.realpathSync(path.dirname(resolvedTarget));
+    if (realTargetParent !== realParent && !isStrictChildPath(realParent, realTargetParent)) {
+      throw new Error("Refusing to remove directory whose real parent escapes staging root.");
+    }
+  }
+  fs.rmSync(resolvedTarget, { recursive: true, force: true });
+}
 
 const EXCLUDED_PLUGIN_DATA_ROOTS = new Set([
   "syncly",
@@ -298,8 +339,7 @@ function writePortableFile(
 ): boolean {
   if (!isSafeRelativePath(entry.relPath)) return false;
   const targetPath = path.resolve(baseDir, entry.relPath);
-  const resolvedBase = path.resolve(baseDir);
-  if (targetPath !== resolvedBase && !targetPath.startsWith(`${resolvedBase}${path.sep}`)) {
+  if (!isStrictChildPath(baseDir, targetPath)) {
     return false;
   }
 
@@ -1120,7 +1160,7 @@ export async function exportHostBundle(
     if (fs.existsSync(accountsDir)) {
       try {
         for (const accountId of fs.readdirSync(accountsDir)) {
-          if (!SAFE_ID_REGEX.test(accountId)) continue;
+          if (!isSafeId(accountId)) continue;
           const accAbs = path.join(accountsDir, accountId);
           if (!fs.statSync(accAbs).isDirectory()) continue;
           const accRelPrefix = `.paseo/plugin-data/antigravitly/accounts/${accountId}`;
@@ -1204,7 +1244,7 @@ export async function exportHostBundle(
 
           // Gem CLI per-account auth cookies & session_state (tiny auth files, NOT chat histories)
           for (const sub of fs.readdirSync(accAbs)) {
-            if (!sub.startsWith("session-") || !SAFE_ID_REGEX.test(sub)) continue;
+            if (!sub.startsWith("session-") || !isSafeId(sub)) continue;
             const subAbs = path.join(accAbs, sub);
             if (!fs.statSync(subAbs).isDirectory()) continue;
             for (const fname of ["cookie.txt", "session_state.json"]) {
@@ -1296,7 +1336,7 @@ export async function exportLocalPluginArchive(
   byteSize: number;
   error?: string;
 }> {
-  if (!SAFE_ID_REGEX.test(pluginId)) {
+  if (!isSafeId(pluginId)) {
     return { pluginId, found: false, fileCount: 0, byteSize: 0, error: "Invalid plugin id." };
   }
 
@@ -1375,7 +1415,7 @@ export function stageUploadedPluginArchive(
   env: HostTransferEnv,
   input: { transferId: string; pluginId: string; gzipBase64: string },
 ): { ok: boolean; pluginId: string; stagedDir: string; fileCount: number } {
-  if (!SAFE_ID_REGEX.test(input.transferId) || !SAFE_ID_REGEX.test(input.pluginId)) {
+  if (!isSafeId(input.transferId) || !isSafeId(input.pluginId)) {
     throw new Error("Invalid transferId or pluginId.");
   }
 
@@ -1386,22 +1426,17 @@ export function stageUploadedPluginArchive(
     throw new Error("Malformed plugin archive payload.");
   }
 
-  const stagedDir = path.join(
-    env.paseoHome,
-    "plugin-data",
-    "syncly",
-    "staging",
-    input.transferId,
-    input.pluginId,
-  );
-  fs.rmSync(stagedDir, { recursive: true, force: true });
+  const stagingBase = path.resolve(env.paseoHome, "plugin-data", "syncly", "staging");
+  const transferDir = resolveSafeChildDir(stagingBase, input.transferId, "transferId");
+  const stagedDir = resolveSafeChildDir(transferDir, input.pluginId, "pluginId");
+  safeRemoveDirWithin(transferDir, stagedDir);
   fs.mkdirSync(stagedDir, { recursive: true });
 
   let written = 0;
   for (const f of payload.files) {
     if (!isSafeRelativePath(f.relPath)) continue;
     const outPath = path.resolve(stagedDir, f.relPath);
-    if (!outPath.startsWith(`${path.resolve(stagedDir)}${path.sep}`)) continue;
+    if (!isStrictChildPath(stagedDir, outPath)) continue;
     atomicWriteFile(outPath, Buffer.from(f.base64, "base64"), f.mode);
     written += 1;
   }
@@ -1504,9 +1539,13 @@ export async function importHostBundle(
     dryRun: boolean;
   },
 ): Promise<HostImportResult> {
-  if (!SAFE_ID_REGEX.test(input.transferId)) {
+  if (!isSafeId(input.transferId)) {
     throw new Error("Invalid transferId.");
   }
+
+  const stagingBase = path.resolve(env.paseoHome, "plugin-data", "syncly", "staging");
+  const stagingRoot = resolveSafeChildDir(stagingBase, input.transferId, "transferId");
+  const syncedPluginsBase = path.resolve(env.paseoHome, "plugin-data", "syncly", "synced-plugins");
 
   const { bundle, dryRun } = input;
   const sectionSet = new Set(bundle.sections);
@@ -1691,7 +1730,6 @@ export async function importHostBundle(
 
   // 6. Apply Plugins (exact mirror: install missing, update enabled/required, copy settings/data, uninstall extras).
   const paseoBin = resolveExecutable("paseo", env.homeDir, env.platform);
-  const stagingRoot = path.join(env.paseoHome, "plugin-data", "syncly", "staging", input.transferId);
 
   if (sectionSet.has("plugins") && bundle.plugins) {
     const targetPlugins = await listInstalledPlugins(env);
@@ -1703,9 +1741,13 @@ export async function importHostBundle(
         pluginsSkipped.push("syncly (self)");
         continue;
       }
+      if (!isSafeId(srcPlugin.id)) {
+        pluginsFailed.push({ id: srcPlugin.id, error: "Invalid plugin ID." });
+        continue;
+      }
 
       const existing = targetById.get(srcPlugin.id);
-      const stagedPluginDir = path.join(stagingRoot, srcPlugin.id);
+      const stagedPluginDir = resolveSafeChildDir(stagingRoot, srcPlugin.id, "pluginId");
       const hasStagedArchive = fs.existsSync(stagedPluginDir);
 
       if (dryRun) {
@@ -1734,23 +1776,21 @@ export async function importHostBundle(
 
         if (srcPlugin.sourceKind === "directory") {
           if (hasStagedArchive) {
-            const destDir = path.join(
-              env.paseoHome,
-              "plugin-data",
-              "syncly",
-              "synced-plugins",
-              srcPlugin.id,
-            );
+            const destDir = resolveSafeChildDir(syncedPluginsBase, srcPlugin.id, "pluginId");
             const alreadyAtDest = existing && existing.installSpec === destDir;
             if (!existing || input.overwriteLocalPlugins) {
-              fs.mkdirSync(path.dirname(destDir), { recursive: true });
-              const prevBackupDir = `${destDir}.prev.${Date.now()}`;
+              fs.mkdirSync(syncedPluginsBase, { recursive: true });
+              const prevBackupDir = resolveSafeChildDir(
+                syncedPluginsBase,
+                `${srcPlugin.id}.prev.${Date.now()}`,
+                "plugin backup directory",
+              );
               if (fs.existsSync(destDir)) {
                 fs.renameSync(destDir, prevBackupDir);
               }
               try {
                 fs.renameSync(stagedPluginDir, destDir);
-                fs.rmSync(prevBackupDir, { recursive: true, force: true });
+                safeRemoveDirWithin(syncedPluginsBase, prevBackupDir);
               } catch (swapErr) {
                 if (fs.existsSync(prevBackupDir) && !fs.existsSync(destDir)) {
                   fs.renameSync(prevBackupDir, destDir);
@@ -1894,15 +1934,11 @@ export async function importHostBundle(
         if (rmRes.exitCode === 0) {
           pluginsUninstalled.push(targetPlugin.id);
           // Also remove synced-plugins folder if it was created by Syncly.
-          const syncedDir = path.join(
-            env.paseoHome,
-            "plugin-data",
-            "syncly",
-            "synced-plugins",
-            targetPlugin.id,
-          );
-          if (fs.existsSync(syncedDir)) {
-            fs.rmSync(syncedDir, { recursive: true, force: true });
+          if (isSafeId(targetPlugin.id)) {
+            const syncedDir = resolveSafeChildDir(syncedPluginsBase, targetPlugin.id, "pluginId");
+            if (fs.existsSync(syncedDir)) {
+              safeRemoveDirWithin(syncedPluginsBase, syncedDir);
+            }
           }
         } else {
           pluginsFailed.push({
@@ -1943,7 +1979,7 @@ export async function importHostBundle(
   // 8. Clean up staging directory for this transfer.
   if (!dryRun && fs.existsSync(stagingRoot)) {
     try {
-      fs.rmSync(stagingRoot, { recursive: true, force: true });
+      safeRemoveDirWithin(stagingBase, stagingRoot);
     } catch {
       // Non-fatal staging cleanup error.
     }

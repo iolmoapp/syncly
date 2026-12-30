@@ -107,7 +107,11 @@ export function isRegistryEntryLocalhost(
       if (id && id !== serverId) continue;
       if (!id && hosts.length > 1) continue;
       const serialized = JSON.stringify(rec);
-      if (/"127\.0\.0\.1(?::\d+)?"|"localhost(?::\d+)?"|"\[::1\](?::\d+)?"|"local:/i.test(serialized)) {
+      if (
+        /"type"\s*:\s*"directSocket"|"socket:|"127\.0\.0\.1(?::\d+)?"|"localhost(?::\d+)?"|"\[::1\](?::\d+)?"|"local:/i.test(
+          serialized,
+        )
+      ) {
         return true;
       }
       if (id === serverId) {

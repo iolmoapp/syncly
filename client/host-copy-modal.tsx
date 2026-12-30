@@ -50,9 +50,20 @@ function formatHostMeta(host: RegisteredSynclyHost): string {
       ? `Error: ${host.lastError}`
       : `${hostPlatformLabel(host.platform)} · Loading summary…`;
   }
+  const pluginBreakdown: string[] = [];
+  if (typeof s.marketplacePluginCount === "number" && s.marketplacePluginCount > 0) {
+    pluginBreakdown.push(`${s.marketplacePluginCount} marketplace`);
+  }
+  if (s.localPluginCount > 0) {
+    pluginBreakdown.push(`${s.localPluginCount} local`);
+  }
+  const pluginLabel =
+    pluginBreakdown.length > 0
+      ? `${s.pluginCount} plugin${s.pluginCount === 1 ? "" : "s"} (${pluginBreakdown.join(", ")})`
+      : `${s.pluginCount} plugin${s.pluginCount === 1 ? "" : "s"}`;
   const parts = [
     hostPlatformLabel(s.platform, s.arch),
-    `${s.pluginCount} plugin${s.pluginCount === 1 ? "" : "s"}`,
+    pluginLabel,
     `${s.mcpServerCount} MCP${s.mcpServerCount === 1 ? "" : "s"}`,
     `${s.skillCount} skill${s.skillCount === 1 ? "" : "s"}`,
   ];
@@ -648,11 +659,12 @@ export function HostCopyModal({
                 </View>
                 <View style={{ flex: 1, gap: 2 }}>
                   <Text style={{ color: colors.foreground, fontSize: fontSm, fontWeight: "600" }}>
-                    Bundle & install local folder plugins
+                    Clone & update local folder plugins
                   </Text>
                   <Text style={{ color: colors.foregroundMuted, fontSize: fontSm }}>
-                    Archives local directory plugins (excluding node_modules & .git) and installs
-                    them on targets.
+                    Clones local directory plugins onto targets (excluding node_modules & .git).
+                    Paseo marketplace plugins are always installed from Paseo Plugins, never cloned
+                    locally.
                   </Text>
                 </View>
               </Pressable>
@@ -735,24 +747,35 @@ export function HostCopyModal({
                 </Text>
                 {res.pluginsInstalled.length > 0 ||
                 res.pluginsUpdated.length > 0 ||
-                res.pluginsUninstalled.length > 0 ? (
-                  <Text style={{ color: colors.foregroundMuted, fontSize: fontSm }}>
-                    Plugins:{" "}
-                    {[
-                      res.pluginsInstalled.length > 0
-                        ? `+${res.pluginsInstalled.length} install (${res.pluginsInstalled.join(", ")})`
-                        : null,
-                      res.pluginsUpdated.length > 0
-                        ? `~${res.pluginsUpdated.length} update (${res.pluginsUpdated.join(", ")})`
-                        : null,
-                      res.pluginsUninstalled.length > 0
-                        ? `-${res.pluginsUninstalled.length} uninstall (${res.pluginsUninstalled.join(", ")})`
-                        : null,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </Text>
-                ) : null}
+                res.pluginsUninstalled.length > 0 ? (() => {
+                  const sourceKindById = new Map(
+                    runOutput.sourcePlugins.map((p) => [p.id, p.sourceKind]),
+                  );
+                  const tagPlugin = (id: string) => {
+                    const kind = sourceKindById.get(id);
+                    if (kind === "registry") return `${id} (marketplace)`;
+                    if (kind === "directory") return `${id} (local)`;
+                    return id;
+                  };
+                  return (
+                    <Text style={{ color: colors.foregroundMuted, fontSize: fontSm }}>
+                      Plugins:{" "}
+                      {[
+                        res.pluginsInstalled.length > 0
+                          ? `+${res.pluginsInstalled.length} install (${res.pluginsInstalled.map(tagPlugin).join(", ")})`
+                          : null,
+                        res.pluginsUpdated.length > 0
+                          ? `~${res.pluginsUpdated.length} update (${res.pluginsUpdated.map(tagPlugin).join(", ")})`
+                          : null,
+                        res.pluginsUninstalled.length > 0
+                          ? `-${res.pluginsUninstalled.length} uninstall (${res.pluginsUninstalled.join(", ")})`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </Text>
+                  );
+                })() : null}
                 {res.loginsApplied.length > 0 ? (
                   <Text style={{ color: colors.foregroundMuted, fontSize: fontSm }}>
                     Logins {res.dryRun ? "to copy" : "copied"}: {res.loginsApplied.join(", ")}

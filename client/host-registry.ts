@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import {
   type HostImportResult,
+  type HostPluginDescriptor,
   type HostSummary,
   exportHostBundleRpc,
   exportHostPluginArchiveRpc,
@@ -204,6 +205,7 @@ export interface HostCopyRunOutput {
   transferId: string;
   sourceHostname: string;
   dryRun: boolean;
+  sourcePlugins: readonly HostPluginDescriptor[];
   results: HostImportResult[];
   errors: Array<{ serverId: string; hostname: string; error: string }>;
 }
@@ -326,6 +328,7 @@ export async function copyHostSettingsAcrossHosts(
     transferId,
     sourceHostname: exported.bundle.sourceHostname || sourceLabel,
     dryRun,
+    sourcePlugins: exported.bundle.plugins ?? [],
     results,
     errors,
   };

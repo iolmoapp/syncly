@@ -189,13 +189,26 @@ export function createDefaultExecRunner(): ExecRunner {
 function buildAugmentedEnv(homeDir: string): NodeJS.ProcessEnv {
   const extraDirs = [
     path.join(homeDir, ".local", "bin"),
+    path.join(homeDir, ".paseo", "bin"),
     path.join(homeDir, ".npm-global", "bin"),
     path.join(homeDir, ".bun", "bin"),
     "/opt/homebrew/bin",
     "/usr/local/bin",
+    "/usr/bin",
     "/Applications/Paseo.app/Contents/Resources/bin",
+    "/opt/Paseo/resources/bin",
+    path.resolve(process.execPath, "..", "..", "Resources", "bin"),
+    path.resolve(process.execPath, "..", "resources", "bin"),
     path.dirname(process.execPath),
   ];
+  if (process.platform === "win32") {
+    if (process.env.LOCALAPPDATA) {
+      extraDirs.push(path.join(process.env.LOCALAPPDATA, "Programs", "Paseo", "resources", "bin"));
+    }
+    if (process.env.APPDATA) {
+      extraDirs.push(path.join(process.env.APPDATA, "npm"));
+    }
+  }
   const curPath = process.env.PATH ?? "";
   const merged = [...extraDirs, ...curPath.split(path.delimiter).filter(Boolean)];
   const deduped = Array.from(new Set(merged));
@@ -363,6 +376,20 @@ function writePortableFile(
   return true;
 }
 
+interface RawPluginRegistryRef {
+  id?: string;
+  url?: string;
+}
+
+interface RawPluginIdentity {
+  kind?: string;
+  path?: string;
+  remote?: string;
+  pluginPath?: string;
+  package?: string;
+  registry?: RawPluginRegistryRef;
+}
+
 interface RawPaseoPluginLsItem {
   id?: string;
   name?: string;
@@ -370,19 +397,160 @@ interface RawPaseoPluginLsItem {
   enabled?: boolean;
   required?: boolean;
   installation?: {
-    identity?: {
-      kind?: string;
-      path?: string;
-      remote?: string;
-      pluginPath?: string;
-      package?: string;
-      registry?: { id?: string; url?: string };
-    };
+    identity?: RawPluginIdentity;
     currentRevision?: string;
   };
 }
 
+const DEFAULT_PASEO_REGISTRY_HOST = "plugins.paseo.sh";
+
+function formatRegistryInstallSpec(registry?: RawPluginRegistryRef): string | null {
+  const id = typeof registry?.id === "string" ? registry.id.trim() : "";
+  if (!id) return null;
+  const rawUrl = typeof registry?.url === "string" ? registry.url.trim() : "";
+  if (!rawUrl) return id;
+  try {
+    const host = new URL(rawUrl).host.toLowerCase();
+    if (host && host !== DEFAULT_PASEO_REGISTRY_HOST) {
+      return `${host}/${id}`;
+    }
+  } catch {
+    // Keep bare owner/slug if URL cannot be parsed.
+  }
+  return id;
+}
+
+function isManagedPaseoPluginPath(candidatePath: string, paseoHome: string): boolean {
+  if (!candidatePath) return false;
+  const managedRoot = path.resolve(paseoHome, "plugins");
+  return isStrictChildPath(managedRoot, candidatePath);
+}
+
+function readPluginSourcesMap(paseoHome: string): Record<string, RawPluginIdentity> {
+  const parsed = readJsonFileSafe(path.join(paseoHome, "plugins", "sources.json"));
+  if (!parsed) return {};
+  const out: Record<string, RawPluginIdentity> = {};
+  for (const [id, val] of Object.entries(parsed)) {
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      out[id] = val as RawPluginIdentity;
+    }
+  }
+  return out;
+}
+
+function inferGitSourceFromManagedCheckout(
+  pluginPathAbs: string,
+  paseoHome: string,
+): { remote: string; pluginPath?: string } | null {
+  const managedRoot = path.resolve(paseoHome, "plugins");
+  let cursor = path.resolve(pluginPathAbs);
+  let checkoutRoot: string | null = null;
+  while (isStrictChildPath(managedRoot, cursor)) {
+    if (fs.existsSync(path.join(cursor, ".git", "config"))) {
+      checkoutRoot = cursor;
+      break;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  if (!checkoutRoot) return null;
+  try {
+    const gitCfg = fs.readFileSync(path.join(checkoutRoot, ".git", "config"), "utf8");
+    const originBlock = gitCfg.match(/\[remote\s+"origin"\]([\s\S]*?)(?=\n\[|$)/);
+    const urlMatch = originBlock?.[1]?.match(/^\s*url\s*=\s*(.+)$/m);
+    const remote = urlMatch?.[1]?.trim();
+    if (!remote) return null;
+    const relSubdir = path.relative(checkoutRoot, path.resolve(pluginPathAbs)).replace(/\\/g, "/");
+    return {
+      remote,
+      ...(relSubdir && relSubdir !== "." ? { pluginPath: relSubdir } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function classifyPluginSource(
+  id: string,
+  rawPath: string,
+  identity: RawPluginIdentity | undefined,
+  sourceEntry: RawPluginIdentity | undefined,
+  paseoHome: string,
+): {
+  sourceKind: HostPluginDescriptor["sourceKind"];
+  installSpec: string;
+  pluginPath?: string;
+  hasLocalArchive: boolean;
+} | null {
+  // 1. Paseo marketplace plugins (both git-backed and npm-backed) always install from Paseo Plugins.
+  const registrySpec =
+    formatRegistryInstallSpec(identity?.registry) ??
+    formatRegistryInstallSpec(sourceEntry?.registry);
+  if (registrySpec) {
+    return {
+      sourceKind: "registry",
+      installSpec: registrySpec,
+      hasLocalArchive: false,
+    };
+  }
+
+  // 2. Direct Git plugins install from their Git remote (never cloned as local folders).
+  const gitRemote =
+    (identity?.kind === "git" && identity.remote) ||
+    (sourceEntry?.kind === "git" && sourceEntry.remote) ||
+    "";
+  if (gitRemote) {
+    const rawSub = identity?.pluginPath ?? sourceEntry?.pluginPath;
+    const pluginPath = rawSub && rawSub !== "." ? rawSub : undefined;
+    return {
+      sourceKind: "git",
+      installSpec: gitRemote,
+      pluginPath,
+      hasLocalArchive: false,
+    };
+  }
+
+  // 3. Direct npm plugins install from npm (never cloned as local folders).
+  const npmPkg =
+    (identity?.kind === "npm" && identity.package) ||
+    (sourceEntry?.kind === "npm" && sourceEntry.package) ||
+    "";
+  if (npmPkg) {
+    return {
+      sourceKind: "npm",
+      installSpec: npmPkg.startsWith("npm:") ? npmPkg : `npm:${npmPkg}`,
+      hasLocalArchive: false,
+    };
+  }
+
+  const effectivePath = identity?.path || rawPath || "";
+  if (!effectivePath) return null;
+
+  // 4. Never clone Paseo's managed <paseoHome>/plugins/ directory as a local folder plugin.
+  if (isManagedPaseoPluginPath(effectivePath, paseoHome)) {
+    const inferredGit = inferGitSourceFromManagedCheckout(effectivePath, paseoHome);
+    if (inferredGit) {
+      return {
+        sourceKind: "git",
+        installSpec: inferredGit.remote,
+        pluginPath: inferredGit.pluginPath,
+        hasLocalArchive: false,
+      };
+    }
+    return null;
+  }
+
+  // 5. True local directory plugin -> clone locally onto target hosts.
+  return {
+    sourceKind: "directory",
+    installSpec: effectivePath,
+    hasLocalArchive: id !== "syncly",
+  };
+}
+
 async function listInstalledPlugins(env: HostTransferEnv): Promise<HostPluginDescriptor[]> {
+  const sourcesMap = readPluginSourcesMap(env.paseoHome);
   const paseoBin = resolveExecutable("paseo", env.homeDir, env.platform);
   if (paseoBin) {
     const res = await env.exec(
@@ -397,56 +565,40 @@ async function listInstalledPlugins(env: HostTransferEnv): Promise<HostPluginDes
           const out: HostPluginDescriptor[] = [];
           for (const raw of parsed as RawPaseoPluginLsItem[]) {
             if (!raw || typeof raw.id !== "string" || !raw.id) continue;
-            const identity = raw.installation?.identity;
-            let sourceKind: HostPluginDescriptor["sourceKind"] = "directory";
-            let installSpec = raw.path || "";
-            let pluginPath: string | undefined;
+            const classified = classifyPluginSource(
+              raw.id,
+              raw.path || "",
+              raw.installation?.identity,
+              sourcesMap[raw.id],
+              env.paseoHome,
+            );
+            if (!classified) continue;
 
-            if (identity?.kind === "git" && identity.registry?.id) {
-              sourceKind = "registry";
-              installSpec = identity.registry.id;
-            } else if (identity?.kind === "git" && identity.remote) {
-              sourceKind = "git";
-              installSpec = identity.remote;
-              if (identity.pluginPath && identity.pluginPath !== ".") {
-                pluginPath = identity.pluginPath;
-              }
-            } else if (identity?.kind === "npm" && identity.package) {
-              sourceKind = "npm";
-              installSpec = identity.package.startsWith("npm:")
-                ? identity.package
-                : `npm:${identity.package}`;
-            } else {
-              sourceKind = "directory";
-              installSpec = identity?.path || raw.path || "";
-            }
-
-            if (!installSpec) continue;
             out.push({
               id: raw.id,
               name: typeof raw.name === "string" ? raw.name : undefined,
               enabled: raw.enabled !== false,
               required: raw.required === true,
-              sourceKind,
-              installSpec,
+              sourceKind: classified.sourceKind,
+              installSpec: classified.installSpec,
               revision:
                 typeof raw.installation?.currentRevision === "string"
                   ? raw.installation.currentRevision
                   : undefined,
-              pluginPath,
+              pluginPath: classified.pluginPath,
               isSelf: raw.id === "syncly",
-              hasLocalArchive: sourceKind === "directory" && raw.id !== "syncly",
+              hasLocalArchive: classified.hasLocalArchive,
             });
           }
           if (out.length > 0) return out;
         }
       } catch {
-        // Fall back to config.json below.
+        // Fall back to config.json + plugins/sources.json below.
       }
     }
   }
 
-  // Fallback: inspect config.json `plugins` map directly.
+  // Fallback: inspect config.json `plugins` map enriched with plugins/sources.json.
   const cfg = readJsonFileSafe(path.join(env.paseoHome, "config.json"));
   const plugins =
     cfg?.plugins && typeof cfg.plugins === "object" && !Array.isArray(cfg.plugins)
@@ -455,15 +607,17 @@ async function listInstalledPlugins(env: HostTransferEnv): Promise<HostPluginDes
   const out: HostPluginDescriptor[] = [];
   for (const [id, entry] of Object.entries(plugins)) {
     const rawPath = typeof entry.path === "string" ? entry.path : "";
-    if (!rawPath) continue;
+    const classified = classifyPluginSource(id, rawPath, undefined, sourcesMap[id], env.paseoHome);
+    if (!classified) continue;
     out.push({
       id,
       enabled: entry.enabled !== false,
       required: entry.required === true,
-      sourceKind: "directory",
-      installSpec: rawPath,
+      sourceKind: classified.sourceKind,
+      installSpec: classified.installSpec,
+      pluginPath: classified.pluginPath,
       isSelf: id === "syncly",
-      hasLocalArchive: id !== "syncly",
+      hasLocalArchive: classified.hasLocalArchive,
     });
   }
   return out;
@@ -707,6 +861,7 @@ export async function getHostSummary(env: HostTransferEnv): Promise<HostSummary>
     pluginCount: plugins.length,
     enabledPluginCount: plugins.filter((p) => p.enabled).length,
     localPluginCount: plugins.filter((p) => p.sourceKind === "directory" && !p.isSelf).length,
+    marketplacePluginCount: plugins.filter((p) => p.sourceKind === "registry").length,
     terminalProfileCount: terminalProfiles.length,
     detectedLogins,
     detectedClis,
@@ -814,9 +969,21 @@ export async function exportHostBundle(
   const localPluginIdsToTransfer: string[] = [];
 
   if (sectionSet.has("plugins")) {
-    plugins = await listInstalledPlugins(env);
+    const rawPlugins = await listInstalledPlugins(env);
+    plugins = rawPlugins.map((p) =>
+      p.sourceKind === "directory"
+        ? {
+            ...p,
+            installSpec: tokenizeHomePaths(p.installSpec, env.homeDir, env.paseoHome),
+            hasLocalArchive: !p.isSelf,
+          }
+        : {
+            ...p,
+            hasLocalArchive: false,
+          },
+    );
     if (input.includeLocalPluginArchives) {
-      for (const p of plugins) {
+      for (const p of rawPlugins) {
         if (p.sourceKind === "directory" && !p.isSelf) {
           localPluginIdsToTransfer.push(p.id);
         }
@@ -1341,7 +1508,12 @@ export async function exportLocalPluginArchive(
   }
 
   const plugins = await listInstalledPlugins(env);
-  const match = plugins.find((p) => p.id === pluginId && p.sourceKind === "directory");
+  const match = plugins.find(
+    (p) =>
+      p.id === pluginId &&
+      p.sourceKind === "directory" &&
+      !isManagedPaseoPluginPath(p.installSpec, env.paseoHome),
+  );
   if (!match || !match.installSpec || !fs.existsSync(match.installSpec)) {
     return {
       pluginId,
@@ -1747,14 +1919,18 @@ export async function importHostBundle(
       }
 
       const existing = targetById.get(srcPlugin.id);
-      const stagedPluginDir = resolveSafeChildDir(stagingRoot, srcPlugin.id, "pluginId");
-      const hasStagedArchive = fs.existsSync(stagedPluginDir);
+      const stagedPluginDir =
+        srcPlugin.sourceKind === "directory"
+          ? resolveSafeChildDir(stagingRoot, srcPlugin.id, "pluginId")
+          : null;
+      const hasStagedArchive = stagedPluginDir !== null && fs.existsSync(stagedPluginDir);
 
       if (dryRun) {
         if (!existing) {
           pluginsInstalled.push(srcPlugin.id);
         } else if (
-          (srcPlugin.sourceKind === "directory" && hasStagedArchive && input.overwriteLocalPlugins) ||
+          (srcPlugin.sourceKind === "directory" &&
+            (existing.sourceKind !== "directory" || input.overwriteLocalPlugins)) ||
           !samePluginSource(srcPlugin, existing) ||
           existing.enabled !== srcPlugin.enabled ||
           existing.required !== srcPlugin.required
@@ -1775,10 +1951,11 @@ export async function importHostBundle(
         let installedOrReplaced = false;
 
         if (srcPlugin.sourceKind === "directory") {
-          if (hasStagedArchive) {
+          if (hasStagedArchive && stagedPluginDir) {
             const destDir = resolveSafeChildDir(syncedPluginsBase, srcPlugin.id, "pluginId");
-            const alreadyAtDest = existing && existing.installSpec === destDir;
-            if (!existing || input.overwriteLocalPlugins) {
+            const alreadyAtDest =
+              existing && existing.sourceKind === "directory" && existing.installSpec === destDir;
+            if (!existing || existing.sourceKind !== "directory" || input.overwriteLocalPlugins) {
               fs.mkdirSync(syncedPluginsBase, { recursive: true });
               const prevBackupDir = resolveSafeChildDir(
                 syncedPluginsBase,
@@ -1838,7 +2015,8 @@ export async function importHostBundle(
             }
           }
         } else {
-          // Registry / Git / npm managed plugin.
+          // Registry (Paseo Plugins marketplace) / Git / npm managed plugin:
+          // ALWAYS install from its marketplace/remote source and NEVER clone locally.
           if (!existing || !samePluginSource(srcPlugin, existing)) {
             if (existing) {
               await env.exec(paseoBin, ["plugin", "remove", srcPlugin.id, "--home", env.paseoHome], {
@@ -1861,6 +2039,11 @@ export async function importHostBundle(
             const instRes = await env.exec(paseoBin, installArgs, { timeoutMs: 120_000 });
             if (instRes.exitCode !== 0) {
               throw new Error((instRes.stderr || instRes.stdout).trim() || "plugin install failed");
+            }
+            // Remove any leftover local clone from an earlier directory-based copy.
+            const staleSyncedDir = resolveSafeChildDir(syncedPluginsBase, srcPlugin.id, "pluginId");
+            if (fs.existsSync(staleSyncedDir)) {
+              safeRemoveDirWithin(syncedPluginsBase, staleSyncedDir);
             }
             installedOrReplaced = true;
           }

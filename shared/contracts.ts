@@ -419,6 +419,7 @@ export const hostSummaryRpc = defineRpc({
     pluginCount: z.number().int().nonnegative(),
     enabledPluginCount: z.number().int().nonnegative(),
     localPluginCount: z.number().int().nonnegative(),
+    marketplacePluginCount: z.number().int().nonnegative().optional(),
     terminalProfileCount: z.number().int().nonnegative(),
     detectedLogins: z.array(z.string()),
     detectedClis: z.array(z.string()),

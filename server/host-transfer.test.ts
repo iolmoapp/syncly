@@ -685,3 +685,236 @@ test("host-transfer: rejects dot segments and traversal IDs across RPC schemas, 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("host-transfer: marketplace plugins (git & npm, incl. sources.json fallback) install from Paseo Plugins and never clone locally, while local plugins clone locally", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "syncly-host-transfer-mkt-"));
+  const srcHome = path.join(root, "src-home");
+  const srcPaseo = path.join(srcHome, ".paseo");
+  const dstHome = path.join(root, "dst-home");
+  const dstPaseo = path.join(dstHome, ".paseo");
+
+  const localDevPluginDir = path.join(srcHome, "paseo-plugins", "my-local-tool");
+  const gitManagedCheckout = path.join(srcPaseo, "plugins", "cleanly", "uuid1", "checkout");
+  const npmManagedPkg = path.join(srcPaseo, "plugins", "mermaid", "uuid2", "package");
+  const customRegCheckout = path.join(srcPaseo, "plugins", "corp-tool", "uuid3", "checkout");
+  const orphanManagedCheckout = path.join(srcPaseo, "plugins", "orphan-git", "uuid4", "checkout");
+
+  try {
+    // Source plugin files
+    writeFile(path.join(localDevPluginDir, "paseo-plugin.json"), JSON.stringify({ id: "my-local-tool" }));
+    writeFile(path.join(localDevPluginDir, "index.server.ts"), "export default () => () => {};");
+    writeFile(path.join(gitManagedCheckout, "paseo-plugin.json"), JSON.stringify({ id: "cleanly" }));
+    writeFile(path.join(npmManagedPkg, "paseo-plugin.json"), JSON.stringify({ id: "mermaid" }));
+    writeFile(path.join(customRegCheckout, "paseo-plugin.json"), JSON.stringify({ id: "corp-tool" }));
+    writeFile(path.join(orphanManagedCheckout, "paseo-plugin.json"), JSON.stringify({ id: "orphan-git" }));
+    writeFile(
+      path.join(orphanManagedCheckout, ".git", "config"),
+      '[remote "origin"]\n\turl = https://github.com/example/orphan-git.git\n',
+    );
+
+    // Source config.json stores every plugin (even marketplace ones!) as directory paths;
+    // Paseo stores the true marketplace/git/npm origins in plugins/sources.json.
+    writeFile(
+      path.join(srcPaseo, "config.json"),
+      JSON.stringify({
+        pluginsEnabled: true,
+        plugins: {
+          "my-local-tool": { source: "directory", path: localDevPluginDir, enabled: true },
+          cleanly: { source: "directory", path: gitManagedCheckout, enabled: true },
+          mermaid: { source: "directory", path: npmManagedPkg, enabled: true },
+          "corp-tool": { source: "directory", path: customRegCheckout, enabled: true },
+          "orphan-git": { source: "directory", path: orphanManagedCheckout, enabled: true },
+          syncly: {
+            source: "directory",
+            path: path.join(srcPaseo, "plugins", "syncly", "uuid0", "checkout"),
+            enabled: true,
+          },
+        },
+      }),
+    );
+    writeFile(
+      path.join(srcPaseo, "plugins", "sources.json"),
+      JSON.stringify({
+        cleanly: {
+          kind: "git",
+          remote: "https://github.com/iolmoapp/cleanly.git",
+          registry: { url: "https://plugins.paseo.sh", id: "iolmoapp/cleanly" },
+        },
+        mermaid: {
+          kind: "npm",
+          registry: { url: "https://plugins.paseo.sh", id: "dutchakdev/mermaid" },
+        },
+        "corp-tool": {
+          kind: "npm",
+          package: "@corp/paseo-tool",
+          registry: { url: "https://plugins.corp.example", id: "corp/tool" },
+        },
+        syncly: {
+          kind: "git",
+          remote: "https://github.com/iolmoapp/syncly.git",
+          registry: { url: "https://plugins.paseo.sh", id: "iolmoapp/syncly" },
+        },
+      }),
+    );
+
+    // 1. Test fallback path: `paseo plugin ls` fails on source (e.g. non-zero exit)
+    const failingLsEnv: HostTransferEnv = {
+      serverId: "srv_src_fallback",
+      hostname: "Source-Fallback",
+      platform: "linux",
+      arch: "x64",
+      homeDir: srcHome,
+      paseoHome: srcPaseo,
+      exec: async () => ({ stdout: "", stderr: "paseo ls unavailable", exitCode: 1 }),
+    };
+
+    const fallbackSummary = await getHostSummary(failingLsEnv);
+    assert.equal(fallbackSummary.localPluginCount, 1);
+    assert.equal(fallbackSummary.marketplacePluginCount, 4); // cleanly, mermaid, corp-tool, syncly
+
+    const fallbackExport = await exportHostBundle(failingLsEnv, {
+      sections: ["plugins"],
+      includeLocalPluginArchives: true,
+    });
+    assert.deepEqual(fallbackExport.localPluginIdsToTransfer, ["my-local-tool"]);
+
+    const byId = new Map((fallbackExport.bundle.plugins ?? []).map((p) => [p.id, p]));
+    assert.equal(byId.get("cleanly")?.sourceKind, "registry");
+    assert.equal(byId.get("cleanly")?.installSpec, "iolmoapp/cleanly");
+    assert.equal(byId.get("cleanly")?.hasLocalArchive, false);
+
+    assert.equal(byId.get("mermaid")?.sourceKind, "registry");
+    assert.equal(byId.get("mermaid")?.installSpec, "dutchakdev/mermaid");
+    assert.equal(byId.get("mermaid")?.hasLocalArchive, false);
+
+    assert.equal(byId.get("corp-tool")?.sourceKind, "registry");
+    assert.equal(byId.get("corp-tool")?.installSpec, "plugins.corp.example/corp/tool");
+    assert.equal(byId.get("corp-tool")?.hasLocalArchive, false);
+
+    assert.equal(byId.get("orphan-git")?.sourceKind, "git");
+    assert.equal(byId.get("orphan-git")?.installSpec, "https://github.com/example/orphan-git.git");
+    assert.equal(byId.get("orphan-git")?.hasLocalArchive, false);
+
+    assert.equal(byId.get("my-local-tool")?.sourceKind, "directory");
+    assert.equal(byId.get("my-local-tool")?.hasLocalArchive, true);
+
+    // Marketplace & managed plugins must NEVER be archived locally even if requested directly.
+    assert.equal((await exportLocalPluginArchive(failingLsEnv, "cleanly")).found, false);
+    assert.equal((await exportLocalPluginArchive(failingLsEnv, "mermaid")).found, false);
+    assert.equal((await exportLocalPluginArchive(failingLsEnv, "orphan-git")).found, false);
+
+    // True local plugin archives cleanly.
+    const localArc = await exportLocalPluginArchive(failingLsEnv, "my-local-tool");
+    assert.equal(localArc.found, true);
+    assert.ok(localArc.gzipBase64);
+
+    // 2. Test live `paseo plugin ls --json` path with npm marketplace plugin + target switchover
+    // Target currently has stale local clone of `cleanly` in synced-plugins/cleanly AND marketplace `my-local-tool`.
+    writeFile(path.join(dstHome, ".local", "bin", "paseo"), "#!/bin/sh\n");
+    fs.chmodSync(path.join(dstHome, ".local", "bin", "paseo"), 0o755);
+    writeFile(path.join(dstPaseo, "config.json"), JSON.stringify({ pluginsEnabled: true }));
+
+    const staleLocalCleanlyDir = path.join(dstPaseo, "plugin-data", "syncly", "synced-plugins", "cleanly");
+    writeFile(path.join(staleLocalCleanlyDir, "stale.txt"), "old-local-clone");
+
+    const installedCalls: Array<{ spec: string; id: string }> = [];
+    const targetPlugins: Array<Record<string, unknown>> = [
+      {
+        id: "syncly",
+        enabled: true,
+        required: false,
+        path: path.join(dstPaseo, "plugins", "syncly", "u", "checkout"),
+        installation: {
+          identity: {
+            kind: "git",
+            registry: { url: "https://plugins.paseo.sh", id: "iolmoapp/syncly" },
+          },
+        },
+      },
+      {
+        id: "cleanly",
+        enabled: true,
+        required: false,
+        path: staleLocalCleanlyDir,
+        installation: { identity: { kind: "directory", path: staleLocalCleanlyDir } },
+      },
+      {
+        id: "my-local-tool",
+        enabled: true,
+        required: false,
+        path: path.join(dstPaseo, "plugins", "my-local-tool", "u", "checkout"),
+        installation: {
+          identity: {
+            kind: "git",
+            registry: { url: "https://plugins.paseo.sh", id: "someone/my-local-tool" },
+          },
+        },
+      },
+    ];
+
+    const dstEnv: HostTransferEnv = {
+      serverId: "srv_dst_mkt",
+      hostname: "Target-Host",
+      platform: "linux",
+      arch: "x64",
+      homeDir: dstHome,
+      paseoHome: dstPaseo,
+      exec: async (_file, args) => {
+        if (args[0] === "plugin" && args[1] === "ls") {
+          return { stdout: JSON.stringify(targetPlugins), stderr: "", exitCode: 0 };
+        }
+        if (args[0] === "plugin" && args[1] === "install") {
+          const spec = args[2]!;
+          const idIdx = args.indexOf("--id");
+          const id = idIdx >= 0 ? args[idIdx + 1]! : path.basename(spec);
+          installedCalls.push({ spec, id });
+          return { stdout: JSON.stringify({ ok: true }), stderr: "", exitCode: 0 };
+        }
+        return { stdout: "{}", stderr: "", exitCode: 0 };
+      },
+    };
+
+    stageUploadedPluginArchive(dstEnv, {
+      transferId: "mkt_transfer_1",
+      pluginId: "my-local-tool",
+      gzipBase64: localArc.gzipBase64!,
+    });
+
+    const impRes = await importHostBundle(dstEnv, {
+      transferId: "mkt_transfer_1",
+      bundle: fallbackExport.bundle,
+      uninstallExtraPlugins: false,
+      overwriteLocalPlugins: true,
+      dryRun: false,
+    });
+
+    assert.equal(impRes.ok, true);
+
+    const installMap = new Map(installedCalls.map((c) => [c.id, c.spec]));
+    // Marketplace plugins installed directly from Paseo Plugins (NOT local paths!)
+    assert.equal(installMap.get("cleanly"), "iolmoapp/cleanly");
+    assert.equal(installMap.get("mermaid"), "dutchakdev/mermaid");
+    assert.equal(installMap.get("corp-tool"), "plugins.corp.example/corp/tool");
+    assert.equal(installMap.get("orphan-git"), "https://github.com/example/orphan-git.git");
+
+    // Stale local clone of `cleanly` was cleaned up and never recreated.
+    assert.equal(fs.existsSync(staleLocalCleanlyDir), false);
+    assert.equal(
+      fs.existsSync(path.join(dstPaseo, "plugin-data", "syncly", "synced-plugins", "mermaid")),
+      false,
+    );
+
+    // Local plugin was cloned locally into synced-plugins/my-local-tool and installed from that folder!
+    const expectedLocalCloneDir = path.join(
+      dstPaseo,
+      "plugin-data",
+      "syncly",
+      "synced-plugins",
+      "my-local-tool",
+    );
+    assert.equal(installMap.get("my-local-tool"), expectedLocalCloneDir);
+    assert.equal(fs.existsSync(path.join(expectedLocalCloneDir, "index.server.ts")), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -93,10 +93,26 @@ interface GlobalComposerObserverState {
   readonly origJsxs: JsxFn;
   readonly wrappedJsx: JsxFn;
   readonly wrappedJsxs: JsxFn;
-  observer: ((props: unknown) => void) | null;
+  readonly observers: Set<(props: unknown) => void>;
+  readonly recentComposerProps: Map<string, Record<string, unknown>>;
+  readonly recentMessageInputProps: Map<string, Record<string, unknown>>;
 }
 
-const OBSERVER_STATE_KEY = Symbol.for("syncly.composerObserver.v4");
+const OBSERVER_STATE_KEY = Symbol.for("syncly.composerObserver.v5");
+const MAX_RECENT_PROPS_CACHE = 64;
+
+function rememberRecentProps(
+  cache: Map<string, Record<string, unknown>>,
+  rawKey: string,
+  props: Record<string, unknown>,
+): void {
+  cache.delete(rawKey);
+  cache.set(rawKey, props);
+  if (cache.size > MAX_RECENT_PROPS_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest) cache.delete(oldest);
+  }
+}
 
 /**
  * Unwraps esbuild/Metro ESM interop wrappers (`__toESM`) to locate the deepest real mutable
@@ -200,6 +216,7 @@ export class ComposerBridge {
   private active = false;
   private disposed = false;
   private hookedRuntime: MutableJsxRuntime | null = null;
+  private boundObserver: ((props: unknown) => void) | null = null;
 
   constructor(callbacks: {
     onComposerChanged: (syncKey: string, kind: ComposerChangeKind, sourceRawKey?: string) => void;
@@ -261,7 +278,50 @@ export class ComposerBridge {
   }
 
   setServerId(serverId: string): void {
+    const changed = this.targetServerId !== serverId;
     this.targetServerId = serverId;
+    if (!serverId) return;
+
+    if (changed) {
+      for (const [rawKey, handle] of this.handlesByRawKey) {
+        if (handle.serverId !== serverId) {
+          try {
+            handle.unsubText();
+          } catch {
+            // Ignore unsubscribe errors.
+          }
+          this.handlesByRawKey.delete(rawKey);
+          this.inputRefsByRawKey.delete(rawKey);
+        }
+      }
+    }
+
+    this.replayRecentPropsForTargetServer();
+  }
+
+  private replayRecentPropsForTargetServer(): void {
+    if (!this.active || this.disposed || !this.targetServerId || !this.hookedRuntime) return;
+    const state = this.hookedRuntime[OBSERVER_STATE_KEY] as GlobalComposerObserverState | undefined;
+    if (!state) return;
+    const prefix = `${this.targetServerId}:`;
+    for (const [rawKey, props] of state.recentComposerProps) {
+      if (rawKey.startsWith(prefix)) {
+        try {
+          this.captureComposerProps(props);
+        } catch {
+          // Ignore stale cached props.
+        }
+      }
+    }
+    for (const [rawKey, props] of state.recentMessageInputProps) {
+      if (rawKey.startsWith(prefix)) {
+        try {
+          this.captureMessageInputProps(props);
+        } catch {
+          // Ignore stale cached props.
+        }
+      }
+    }
   }
 
   start(): () => void {
@@ -285,10 +345,12 @@ export class ComposerBridge {
         this.captureMessageInputProps(p);
       }
     };
+    this.boundObserver = inspect;
 
     if (state) {
-      state.observer = inspect;
+      state.observers.add(inspect);
       this.hookedRuntime = runtime;
+      this.replayRecentPropsForTargetServer();
     } else {
       const origJsx = runtime.jsx;
       const origJsxs = runtime.jsxs;
@@ -298,12 +360,45 @@ export class ComposerBridge {
         origJsxs,
         wrappedJsx: origJsx,
         wrappedJsxs: origJsxs,
-        observer: inspect,
+        observers: new Set([inspect]),
+        recentComposerProps: new Map(),
+        recentMessageInputProps: new Map(),
+      };
+
+      const dispatch = (props: unknown) => {
+        if (!props || typeof props !== "object") return;
+        const p = props as Record<string, unknown>;
+        if (typeof p.onChangeAttachments === "function") {
+          if (typeof p.serverId === "string" && p.serverId && typeof p.agentId === "string" && p.agentId) {
+            rememberRecentProps(nextState.recentComposerProps, `${p.serverId}:${p.agentId}`, p);
+          }
+        } else if (typeof p.voiceAgentId === "string") {
+          if (
+            typeof p.voiceServerId === "string" &&
+            p.voiceServerId &&
+            p.voiceAgentId
+          ) {
+            rememberRecentProps(
+              nextState.recentMessageInputProps,
+              `${p.voiceServerId}:${p.voiceAgentId}`,
+              p,
+            );
+          }
+        } else {
+          return;
+        }
+        for (const obs of nextState.observers) {
+          try {
+            obs(p);
+          } catch {
+            // Never interfere with React rendering or sibling host observers.
+          }
+        }
       };
 
       const wrappedJsx: JsxFn = (type, props, key) => {
         try {
-          nextState.observer?.(props);
+          dispatch(props);
         } catch {
           // Never interfere with React rendering.
         }
@@ -312,7 +407,7 @@ export class ComposerBridge {
 
       const wrappedJsxs: JsxFn = (type, props, key) => {
         try {
-          nextState.observer?.(props);
+          dispatch(props);
         } catch {
           // Never interfere with React rendering.
         }
@@ -331,7 +426,8 @@ export class ComposerBridge {
       } else {
         assignRuntimeFn(runtime, "jsx", origJsx);
         assignRuntimeFn(runtime, "jsxs", origJsxs);
-        nextState.observer = null;
+        nextState.observers.clear();
+        this.boundObserver = null;
       }
     }
 
@@ -343,15 +439,23 @@ export class ComposerBridge {
     this.disposed = true;
 
     const runtime = this.hookedRuntime;
+    const observer = this.boundObserver;
     this.hookedRuntime = null;
+    this.boundObserver = null;
     if (runtime) {
       const state = runtime[OBSERVER_STATE_KEY] as GlobalComposerObserverState | undefined;
       if (state) {
-        state.observer = null;
-        // Restore originals only when nothing wrapped on top of us (preserves Attachly/Sidebarly).
-        if (runtime.jsx === state.wrappedJsx && runtime.jsxs === state.wrappedJsxs) {
+        if (observer) state.observers.delete(observer);
+        // Restore originals only when all multi-host Syncly bridges stopped and nothing wrapped on top.
+        if (
+          state.observers.size === 0 &&
+          runtime.jsx === state.wrappedJsx &&
+          runtime.jsxs === state.wrappedJsxs
+        ) {
           assignRuntimeFn(runtime, "jsx", state.origJsx);
           assignRuntimeFn(runtime, "jsxs", state.origJsxs);
+          state.recentComposerProps.clear();
+          state.recentMessageInputProps.clear();
           delete runtime[OBSERVER_STATE_KEY];
         }
       }
@@ -411,7 +515,7 @@ export class ComposerBridge {
     ) {
       return;
     }
-    if (this.targetServerId && serverId !== this.targetServerId) return;
+    if (!this.targetServerId || serverId !== this.targetServerId) return;
 
     const rawKey = `${serverId}:${rawAgentId}`;
     const hasObjectRef = Boolean(ref && typeof ref === "object" && "current" in ref);
@@ -606,7 +710,7 @@ export class ComposerBridge {
     ) {
       return;
     }
-    if (this.targetServerId && serverId !== this.targetServerId) return;
+    if (!this.targetServerId || serverId !== this.targetServerId) return;
 
     const workspaceId =
       typeof p.workspaceId === "string" && p.workspaceId.trim().length > 0

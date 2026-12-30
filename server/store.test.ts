@@ -477,4 +477,17 @@ describe("SynclyStore & handlers end-to-end (plugin settings)", () => {
       await rm(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it("reads friendly hostname from host-name.txt (e.g. Android Paseolly host) instead of raw localhost", async () => {
+    const tmpHome = await mkdtemp(path.join(os.tmpdir(), "syncly-hostname-test-"));
+    try {
+      await writeFile(path.join(tmpHome, "host-name.txt"), "POCO F7\n", "utf8");
+      const store = new SynclyStore(tmpHome);
+      await store.ensureInitialized();
+      assert.equal(store.getHostHostname(), "POCO F7");
+      await store.dispose();
+    } finally {
+      await rm(tmpHome, { recursive: true, force: true });
+    }
+  });
 });

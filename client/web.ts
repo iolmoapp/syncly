@@ -61,11 +61,16 @@ export function isElectronDesktopRuntime(): boolean {
   return Boolean(win?.paseoDesktop && typeof win.paseoDesktop.invoke === "function");
 }
 
+function isRawIpName(name: string): boolean {
+  const trimmed = name.trim();
+  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(trimmed) || trimmed.includes(":");
+}
+
 export function getWebDeviceName(): string | null {
   const win = getWebWindow();
   if (!win) return null;
   const desktopName = win.paseoDesktop?.deviceName?.trim();
-  if (desktopName) return desktopName;
+  if (desktopName && !isRawIpName(desktopName)) return desktopName;
   const ua = win.navigator?.userAgent ?? "";
   if (/Macintosh|Mac OS/i.test(ua)) return isElectronDesktopRuntime() ? "Mac Desktop" : "Mac Browser";
   if (/Windows/i.test(ua)) return isElectronDesktopRuntime() ? "Windows Desktop" : "Windows Browser";
@@ -74,39 +79,59 @@ export function getWebDeviceName(): string | null {
 }
 
 /**
- * Determines whether the current web/Electron client runs directly on the host machine for `serverId`.
+ * Parses Paseo's `@paseo:daemon-registry` JSON string (shared across web localStorage and mobile
+ * AsyncStorage) to determine whether `serverId` is configured as a localhost daemon on this device.
+ * Returns `true` if localhost, `false` if matched as remote, or `null` if unknown.
  */
-export function isWebHostClientForServer(serverId: string, hostHostname?: string): boolean {
-  const win = getWebWindow();
-  if (!win) return false;
-
+export function isRegistryEntryLocalhost(
+  rawRegistry: string | null | undefined,
+  serverId: string,
+): boolean | null {
+  if (!rawRegistry || !serverId) return null;
   try {
-    const raw = win.localStorage?.getItem("@paseo:daemon-registry");
-    if (raw) {
-      const parsed = JSON.parse(raw) as unknown;
-      const hosts = Array.isArray(parsed)
-        ? parsed
-        : parsed && typeof parsed === "object" && Array.isArray((parsed as { hosts?: unknown[] }).hosts)
-          ? (parsed as { hosts: unknown[] }).hosts
-          : [];
-      for (const item of hosts) {
-        if (!item || typeof item !== "object") continue;
-        const rec = item as Record<string, unknown>;
-        const id = typeof rec.serverId === "string" ? rec.serverId : "";
-        if (id && serverId && id !== serverId) continue;
-        if (!id && hosts.length > 1) continue;
-        const serialized = JSON.stringify(rec);
-        if (/"127\.0\.0\.1(?::\d+)?"|"localhost(?::\d+)?"|"\[::1\](?::\d+)?"|"local:/i.test(serialized)) {
-          return true;
-        }
-        if (id === serverId) {
-          return false;
-        }
+    const parsed = JSON.parse(rawRegistry) as unknown;
+    const hosts = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === "object" && Array.isArray((parsed as { hosts?: unknown[] }).hosts)
+        ? (parsed as { hosts: unknown[] }).hosts
+        : [];
+    for (const item of hosts) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const id =
+        typeof rec.serverId === "string"
+          ? rec.serverId
+          : typeof rec.id === "string"
+            ? rec.id
+            : "";
+      if (id && id !== serverId) continue;
+      if (!id && hosts.length > 1) continue;
+      const serialized = JSON.stringify(rec);
+      if (/"127\.0\.0\.1(?::\d+)?"|"localhost(?::\d+)?"|"\[::1\](?::\d+)?"|"local:/i.test(serialized)) {
+        return true;
+      }
+      if (id === serverId) {
+        return false;
       }
     }
   } catch {
-    // Fall through to Electron / location checks.
+    // Ignore malformed registry payload.
   }
+  return null;
+}
+
+/**
+ * Determines whether the current web/Electron client runs directly on the host machine for `serverId`.
+ */
+export function isWebHostClientForServer(serverId: string, _hostHostname?: string): boolean {
+  const win = getWebWindow();
+  if (!win) return false;
+
+  const registryMatch = isRegistryEntryLocalhost(
+    win.localStorage?.getItem("@paseo:daemon-registry"),
+    serverId,
+  );
+  if (registryMatch !== null) return registryMatch;
 
   if (isElectronDesktopRuntime()) {
     return true;

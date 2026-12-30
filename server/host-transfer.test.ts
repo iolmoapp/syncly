@@ -206,8 +206,12 @@ test("host-transfer: macOS source -> Linux target copies all 6 logins, MCPs, ski
     writeFile(path.join(srcHome, ".codex", "auth.json"), JSON.stringify({ tokens: { access: "tok_codex" } }));
     writeFile(path.join(srcHome, ".codex", ".env"), `CODEX_HOME=${srcHome}/.codex\n`);
     writeFile(
+      path.join(srcHome, ".codex", "antigravitly-models.json"),
+      JSON.stringify({ models: [{ slug: "gemini-2.5-pro" }] }),
+    );
+    writeFile(
       path.join(srcHome, ".codex", "config.toml"),
-      `model = "gpt-5"\n\n# mcpsly:start\n[mcp_servers.demo]\ncommand = "${srcHome}/bin/demo"\n# mcpsly:end\n`,
+      `model = "gpt-5"\nmodel_catalog_json = "${srcHome}/.codex/antigravitly-models.json"\n\n# mcpsly:start\n[mcp_servers.demo]\ncommand = "${srcHome}/bin/demo"\n# mcpsly:end\n`,
     );
     // 3. OpenCode (+ opencode.db that MUST NOT copy)
     writeFile(path.join(srcHome, ".local", "share", "opencode", "auth.json"), JSON.stringify({ k: "tok_oc" }));
@@ -465,6 +469,17 @@ test("host-transfer: macOS source -> Linux target copies all 6 logins, MCPs, ski
     // Verify Claude Keychain -> Linux .credentials.json + NO projects leaked into ~/.claude.json
     assert.ok(
       fs.readFileSync(path.join(dstHome, ".claude", ".credentials.json"), "utf8").includes("tok_claude"),
+    );
+    // Verify Codex antigravitly-models.json copied alongside config.toml
+    assert.ok(
+      fs
+        .readFileSync(path.join(dstHome, ".codex", "antigravitly-models.json"), "utf8")
+        .includes("gemini-2.5-pro"),
+    );
+    assert.ok(
+      fs
+        .readFileSync(path.join(dstHome, ".codex", "config.toml"), "utf8")
+        .includes(`${dstHome}/.codex/antigravitly-models.json`),
     );
     const dstClaudeJson = JSON.parse(fs.readFileSync(path.join(dstHome, ".claude.json"), "utf8"));
     assert.equal(dstClaudeJson.oauthAccount.emailAddress, "alice@example.com");

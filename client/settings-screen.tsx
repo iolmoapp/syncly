@@ -349,27 +349,7 @@ export function SynclySettingsScreen(props: SynclySettingsProps) {
                       size={16}
                       color={dev.isHostClient ? theme.colors.accent : theme.colors.foregroundMuted}
                     />
-                    <HostCopyModal
-        open={hostCopyModalOpen}
-        onOpenChange={setHostCopyModalOpen}
-        theme={theme}
-        layout={layout}
-        hosts={connectedHosts}
-        currentServerId={live.serverId}
-        onRefreshHosts={async () => {
-          await refreshAllSynclyHostSummaries();
-        }}
-        onCompleted={(output) => {
-          const okCount = output.results.filter((r) => r.ok).length;
-          const totalCount = output.results.length + output.errors.length;
-          toast.show(
-            `Host settings copied from ${output.sourceHostname} to ${okCount}/${totalCount} host${totalCount === 1 ? "" : "s"}.`,
-            { variant: okCount === totalCount ? "success" : "info" },
-          );
-          void statusQuery.refetch();
-        }}
-      />
-    </View>
+                  </View>
                 </SettingsRow>
               );
             })

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { watch, type FSWatcher } from "node:fs";
+import { readFileSync, watch, type FSWatcher } from "node:fs";
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -93,7 +93,15 @@ function isRawIpAddress(value: string): boolean {
   return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(value) || value.includes(":");
 }
 
-function resolveFriendlyHostname(): string {
+function resolveFriendlyHostname(paseoHome: string = resolvePaseoHome()): string {
+  try {
+    const custom = readFileSync(path.join(paseoHome, "host-name.txt"), "utf8").trim();
+    if (custom) return custom;
+  } catch {
+    // No custom host-name.txt; fall back to env / OS hostname.
+  }
+  const envName = process.env.PASEO_HOST_NAME?.trim();
+  if (envName) return envName;
   const raw = os.hostname().trim().replace(/\.local$/i, "");
   if (process.platform === "darwin" && (!raw || isRawIpAddress(raw))) {
     try {
@@ -118,7 +126,7 @@ export class SynclyStore {
   private readonly blobsDir: string;
   private readonly hostPluginSettingsDir: string;
   private readonly hostPlatform: string = process.platform;
-  private readonly hostHostname: string = resolveFriendlyHostname();
+  private readonly hostHostname: string;
   private readonly shouldBroadcastHostPluginSettings: () => Promise<boolean>;
 
   private serverId = "local-host";
@@ -156,6 +164,7 @@ export class SynclyStore {
 
   constructor(paseoHome: string = resolvePaseoHome(), options: SynclyStoreOptions = {}) {
     this.paseoHome = paseoHome;
+    this.hostHostname = resolveFriendlyHostname(paseoHome);
     this.dataDir = path.join(paseoHome, "plugin-data", "syncly");
     this.statePath = path.join(this.dataDir, "state.json");
     this.deviceSettingsPath = path.join(this.dataDir, "device-settings.json");

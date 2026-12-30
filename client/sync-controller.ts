@@ -50,6 +50,7 @@ import {
 import {
   getWebDeviceName,
   isElectronDesktopRuntime,
+  isRegistryEntryLocalhost,
   isWebHostClientForServer,
   subscribeWebLifecycle,
 } from "./web";
@@ -149,6 +150,7 @@ export class SynclyController {
   private isHostClient = false;
   private serverId = "";
   private hostHostname = "";
+  private hostPlatform = "";
   private serverRev = 0;
   private hostPluginSettingsRev = 0;
 
@@ -397,6 +399,7 @@ export class SynclyController {
       if (this.disposed) return;
       this.serverId = info.serverId;
       this.hostHostname = info.hostHostname;
+      this.hostPlatform = info.hostPlatform;
       updateSynclyHostMeta(this.hostInstanceId, {
         serverId: info.serverId,
         hostname: info.hostHostname,
@@ -404,7 +407,7 @@ export class SynclyController {
       });
       this.connectedDevices = info.connectedDevices;
       this.knownDevices = info.knownDevices;
-      this.isHostClient = this.resolveEffectiveHostRole(this.serverId, this.hostHostname);
+      this.isHostClient = await this.resolveEffectiveHostRole(this.serverId, this.hostHostname);
       if (this.isHostClient && this.hostHostname && isRawIpName(this.deviceName)) {
         this.deviceName = this.hostHostname;
       }
@@ -466,9 +469,26 @@ export class SynclyController {
     }
   }
 
-  private resolveEffectiveHostRole(serverId: string, hostHostname?: string): boolean {
-    if (Platform.OS !== "web") return false;
-    return isWebHostClientForServer(serverId, hostHostname);
+  private async resolveEffectiveHostRole(
+    serverId: string,
+    hostHostname?: string,
+  ): Promise<boolean> {
+    if (Platform.OS === "web") {
+      return isWebHostClientForServer(serverId, hostHostname);
+    }
+    // On Android (e.g. Paseolly running Paseo daemon locally on 127.0.0.1:6767), check
+    // Paseo's persisted daemon registry so the local phone app acts as the host client.
+    if (Platform.OS === "android" && this.hostPlatform === "android") {
+      try {
+        const raw = await this.storage.getItem("@paseo:daemon-registry");
+        const localMatch = isRegistryEntryLocalhost(raw, serverId);
+        if (localMatch !== null) return localMatch;
+      } catch {
+        // Fall through to android-on-android default.
+      }
+      return true;
+    }
+    return false;
   }
 
   private openStream(): void {
@@ -594,9 +614,10 @@ export class SynclyController {
           const info = await this.client.rpc(getStatusRpc, {});
           this.serverId = info.serverId;
           this.hostHostname = info.hostHostname;
+          this.hostPlatform = info.hostPlatform;
         }
 
-        const resolvedRole = this.resolveEffectiveHostRole(this.serverId, this.hostHostname);
+        const resolvedRole = await this.resolveEffectiveHostRole(this.serverId, this.hostHostname);
         if (resolvedRole !== this.isHostClient) {
           this.isHostClient = resolvedRole;
           this.openStream();
@@ -629,6 +650,9 @@ export class SynclyController {
             }
           }
 
+          const allowSeed =
+            this.isHostClient ||
+            (this.hostPlatform === "android" || this.hostPlatform === "linux");
           const res = await this.client.rpc(handshakeRpc, {
             clientId: this.clientId,
             deviceName: this.deviceName,
@@ -636,7 +660,7 @@ export class SynclyController {
             isHostClient: this.isHostClient,
             lastSyncedServerRev: wm?.serverRev ?? 0,
             localHashes: local.hashes,
-            ...(this.isHostClient
+            ...(allowSeed
               ? {
                   locallyModifiedKeys,
                   hostSeedValues: local.values,

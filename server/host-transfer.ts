@@ -1210,14 +1210,15 @@ export async function exportHostBundle(
       [".codex/auth.json", false],
       [".codex/.env", true],
       [".codex/config.toml", true],
+      [".codex/antigravitly-models.json", false],
     ] as const) {
       const f = readPortableFile(path.join(env.homeDir, rel), rel, env, {
         tokenize,
-        forceMode: rel === ".codex/config.toml" ? 0o644 : 0o600,
+        forceMode: rel === ".codex/config.toml" || rel === ".codex/antigravitly-models.json" ? 0o644 : 0o600,
       });
       if (f) {
         harnessLoginFiles.push(f);
-        if (rel !== ".codex/config.toml") codexFound = true;
+        if (rel === ".codex/auth.json" || rel === ".codex/.env") codexFound = true;
       }
     }
     if (codexFound) detectedLogins.push("Codex");
@@ -1764,6 +1765,37 @@ export async function importHostBundle(
       env.homeDir,
       env.paseoHome,
     );
+    // Drop copied host-specific absolute `agents.providers.<id>.command` overrides that do not exist
+    // on the target host (e.g. macOS account-switcher wrappers), letting target PATH defaults resolve.
+    const mergedAgents =
+      merged.agents && typeof merged.agents === "object" && !Array.isArray(merged.agents)
+        ? (merged.agents as Record<string, unknown>)
+        : null;
+    const mergedProviders =
+      mergedAgents?.providers &&
+      typeof mergedAgents.providers === "object" &&
+      !Array.isArray(mergedAgents.providers)
+        ? (mergedAgents.providers as Record<string, unknown>)
+        : null;
+    if (mergedProviders) {
+      for (const [provId, rawProv] of Object.entries(mergedProviders)) {
+        if (!rawProv || typeof rawProv !== "object" || Array.isArray(rawProv)) continue;
+        const provObj = rawProv as Record<string, unknown>;
+        const cmd = provObj.command;
+        const cmd0 =
+          Array.isArray(cmd) && typeof cmd[0] === "string"
+            ? cmd[0].trim()
+            : typeof cmd === "string"
+              ? cmd.trim()
+              : "";
+        if (cmd0 && path.isAbsolute(cmd0) && !fs.existsSync(cmd0)) {
+          delete provObj.command;
+          warnings.push(
+            `Skipped missing provider command override for '${provId}' (${cmd0}); using target PATH default.`,
+          );
+        }
+      }
+    }
     if (sectionSet.has("plugins") && bundle.plugins && bundle.plugins.length > 0) {
       merged.pluginsEnabled = true;
     }

@@ -108,12 +108,13 @@ function stripTrailingSlash(p: string): string {
   return p.length > 1 ? p.replace(/[\\/]+$/, "") : p;
 }
 
-/** Replaces source machine home & paseoHome paths with portable tokens. */
+/** Replaces source machine paseoHome & home paths with portable tokens. */
 export function tokenizeHomePaths(text: string, homeDir: string, paseoHome: string): string {
   let out = text;
   const cleanPaseo = stripTrailingSlash(paseoHome);
   const cleanHome = stripTrailingSlash(homeDir);
-  if (cleanPaseo && cleanPaseo !== `${cleanHome}/.paseo` && cleanPaseo !== `${cleanHome}\\.paseo`) {
+  // Always tokenize paseoHome before homeDir so hosts where paseoHome != homeDir/.paseo (e.g. Android Paseolly) resolve cleanly.
+  if (cleanPaseo) {
     out = out.split(cleanPaseo).join(PASEO_HOME_TOKEN);
   }
   if (cleanHome) {

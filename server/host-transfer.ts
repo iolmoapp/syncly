@@ -1025,15 +1025,33 @@ export async function exportHostBundle(
 
         if (pluginId === "antigravitly") {
           // Only non-credential settings here; accounts/gateway live under "harnessLogins".
-          for (const fname of ["settings.json", "mcp.json"]) {
-            const f = readPortableFile(
-              path.join(pDir, fname),
-              `plugin-data/antigravitly/${fname}`,
-              env,
-              { tokenize: true },
+          const rawAgySettings = readJsonFileSafe(path.join(pDir, "settings.json"));
+          if (rawAgySettings) {
+            const sanitized: Record<string, unknown> = { ...rawAgySettings };
+            if (
+              typeof sanitized.gemBinaryPath === "string" &&
+              path.isAbsolute(sanitized.gemBinaryPath.trim())
+            ) {
+              sanitized.gemBinaryPath = "";
+            }
+            const tokenized = rewriteJsonStrings(sanitized, (s) =>
+              tokenizeHomePaths(s, env.homeDir, env.paseoHome),
             );
-            if (f) pluginDataFiles.push(f);
+            pluginDataFiles.push({
+              relPath: "plugin-data/antigravitly/settings.json",
+              encoding: "utf8",
+              content: `${JSON.stringify(tokenized, null, 2)}\n`,
+              mode: 0o600,
+              tokenizePaths: true,
+            });
           }
+          const mcpFile = readPortableFile(
+            path.join(pDir, "mcp.json"),
+            "plugin-data/antigravitly/mcp.json",
+            env,
+            { tokenize: true },
+          );
+          if (mcpFile) pluginDataFiles.push(mcpFile);
           continue;
         }
 
@@ -1304,17 +1322,43 @@ export async function exportHostBundle(
         false,
       ],
     ];
+    let systemAgyTokenExported = false;
     for (const [abs, rel, tokenize] of systemAgyFiles) {
       const f = readPortableFile(abs, rel, env, { tokenize, forceMode: 0o600 });
       if (f) {
         harnessLoginFiles.push(f);
-        if (rel.includes("antigravity-oauth-token")) agyFound = true;
+        if (rel.includes("antigravity-oauth-token")) {
+          agyFound = true;
+          systemAgyTokenExported = true;
+        }
       }
     }
 
     // Antigravitly multi-account auth + Gem CLI cookies/gateway (NO sessions/agy-sessions/logs!)
     const agyPluginDataDir = path.join(env.paseoHome, "plugin-data", "antigravitly");
+    const agySettingsJson = readJsonFileSafe(path.join(agyPluginDataDir, "settings.json"));
     for (const fname of [".antigravitly-system-agy-email.json", "settings.json"]) {
+      if (fname === "settings.json" && agySettingsJson) {
+        // Clear host-specific absolute gemBinaryPath so cross-OS targets auto-resolve their own gem binary.
+        const sanitizedSettings: Record<string, unknown> = { ...agySettingsJson };
+        if (
+          typeof sanitizedSettings.gemBinaryPath === "string" &&
+          path.isAbsolute(sanitizedSettings.gemBinaryPath.trim())
+        ) {
+          sanitizedSettings.gemBinaryPath = "";
+        }
+        const tokenized = rewriteJsonStrings(sanitizedSettings, (s) =>
+          tokenizeHomePaths(s, env.homeDir, env.paseoHome),
+        );
+        harnessLoginFiles.push({
+          relPath: `.paseo/plugin-data/antigravitly/${fname}`,
+          encoding: "utf8",
+          content: `${JSON.stringify(tokenized, null, 2)}\n`,
+          mode: 0o600,
+          tokenizePaths: true,
+        });
+        continue;
+      }
       const f = readPortableFile(
         path.join(agyPluginDataDir, fname),
         `.paseo/plugin-data/antigravitly/${fname}`,
@@ -1431,6 +1475,62 @@ export async function exportHostBundle(
         }
       } catch {
         warnings.push("Failed to enumerate some Antigravitly accounts during export.");
+      }
+    }
+
+    // If source host (e.g. macOS Keychain) had no system ~/.gemini/antigravity-cli/antigravity-oauth-token file,
+    // also export the active isolated Antigravitly account's token to system path so Linux/Android targets are signed in immediately.
+    if (!systemAgyTokenExported && fs.existsSync(accountsDir)) {
+      const preferredOrder = [
+        typeof agySettingsJson?.activeAgyAccountId === "string"
+          ? agySettingsJson.activeAgyAccountId.trim()
+          : "",
+        typeof agySettingsJson?.defaultAccountId === "string"
+          ? agySettingsJson.defaultAccountId.trim()
+          : "",
+        ...(() => {
+          try {
+            return fs.readdirSync(accountsDir);
+          } catch {
+            return [];
+          }
+        })(),
+      ].filter(Boolean);
+
+      for (const accId of preferredOrder) {
+        if (!isSafeId(accId)) continue;
+        const accAgyHome = path.join(accountsDir, accId, "agy-home");
+        const primary = readPortableFile(
+          path.join(accAgyHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+          ".gemini/antigravity-cli/antigravity-oauth-token",
+          env,
+          { tokenize: false, forceMode: 0o600 },
+        );
+        const unified = readPortableFile(
+          path.join(accAgyHome, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"),
+          ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+          env,
+          { tokenize: false, forceMode: 0o600 },
+        );
+        const tok = primary ?? unified;
+        if (!tok) continue;
+        harnessLoginFiles.push({
+          ...tok,
+          relPath: ".gemini/antigravity-cli/antigravity-oauth-token",
+        });
+        harnessLoginFiles.push({
+          ...(unified ?? tok),
+          relPath: ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+        });
+        const emailF = readPortableFile(
+          path.join(accAgyHome, ".antigravitly-agy-email.json"),
+          ".paseo/plugin-data/antigravitly/.antigravitly-system-agy-email.json",
+          env,
+          { tokenize: true, forceMode: 0o600 },
+        );
+        if (emailF) harnessLoginFiles.push(emailF);
+        agyFound = true;
+        break;
       }
     }
 
@@ -1664,19 +1764,55 @@ async function runLocalPluginPostUnpack(
   pluginId: string,
 ): Promise<void> {
   const pkg = readJsonFileSafe(path.join(pluginDir, "package.json"));
-  const hasDeps =
-    Boolean(pkg?.dependencies && Object.keys(pkg.dependencies as object).length > 0) ||
-    Boolean(pkg?.devDependencies && Object.keys(pkg.devDependencies as object).length > 0);
+  const hasProdDeps = Boolean(
+    pkg?.dependencies && Object.keys(pkg.dependencies as object).length > 0,
+  );
+  const manifest = readJsonFileSafe(path.join(pluginDir, "paseo-plugin.json"));
+  const buildSteps = Array.isArray(manifest?.build) ? manifest.build : [];
+  const npmBin = resolveExecutable("npm", env.homeDir, env.platform);
 
-  if (hasDeps) {
-    const npmBin = resolveExecutable("npm", env.homeDir, env.platform);
+  // If the plugin declares build steps (e.g. `npm ci --omit=dev --ignore-scripts`), run those
+  // instead of a full `npm install` that pulls heavy devDependencies on mobile/ARM hosts.
+  let ranBuildInstall = false;
+  for (const step of buildSteps) {
+    if (Array.isArray(step) && step.length > 0 && step.every((x) => typeof x === "string")) {
+      const [cmd, ...args] = step as string[];
+      const bin = resolveExecutable(cmd!, env.homeDir, env.platform) ?? cmd!;
+      if (cmd === "npm" && (args[0] === "ci" || args[0] === "install")) {
+        ranBuildInstall = true;
+      }
+      const bRes = await env.exec(bin, args, { cwd: pluginDir, timeoutMs: 180_000 });
+      if (bRes.exitCode !== 0) {
+        // Fall back from `npm ci` to production-only `npm install` when lockfile is missing/outdated.
+        if (cmd === "npm" && args[0] === "ci" && npmBin) {
+          const fallbackRes = await env.exec(
+            npmBin,
+            ["install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
+            { cwd: pluginDir, timeoutMs: 180_000 },
+          );
+          if (fallbackRes.exitCode === 0) continue;
+        }
+        warnings.push(
+          `Build step '${cmd}' failed for '${pluginId}': ${(bRes.stderr || bRes.stdout).trim().slice(0, 180)}`,
+        );
+      }
+    }
+  }
+
+  if (!ranBuildInstall && hasProdDeps) {
     if (!npmBin) {
-      warnings.push(`npm not found on target host — skipped dependency install for local plugin '${pluginId}'.`);
+      warnings.push(
+        `npm not found on target host — skipped dependency install for local plugin '${pluginId}'.`,
+      );
     } else {
-      const npmRes = await env.exec(npmBin, ["install", "--no-audit", "--no-fund"], {
-        cwd: pluginDir,
-        timeoutMs: 180_000,
-      });
+      const npmRes = await env.exec(
+        npmBin,
+        ["install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
+        {
+          cwd: pluginDir,
+          timeoutMs: 180_000,
+        },
+      );
       if (npmRes.exitCode !== 0) {
         warnings.push(
           `npm install warning for '${pluginId}': ${(npmRes.stderr || npmRes.stdout).trim().slice(0, 180)}`,
@@ -1684,21 +1820,100 @@ async function runLocalPluginPostUnpack(
       }
     }
   }
+}
 
-  // Run declared paseo-plugin.json build steps if any (Paseo skips build for directory installs).
-  const manifest = readJsonFileSafe(path.join(pluginDir, "paseo-plugin.json"));
-  const buildSteps = Array.isArray(manifest?.build) ? manifest.build : [];
-  for (const step of buildSteps) {
-    if (Array.isArray(step) && step.length > 0 && step.every((x) => typeof x === "string")) {
-      const [cmd, ...args] = step as string[];
-      const bin = resolveExecutable(cmd!, env.homeDir, env.platform) ?? cmd!;
-      const bRes = await env.exec(bin, args, { cwd: pluginDir, timeoutMs: 120_000 });
-      if (bRes.exitCode !== 0) {
-        warnings.push(
-          `Build step '${cmd}' failed for '${pluginId}': ${(bRes.stderr || bRes.stdout).trim().slice(0, 180)}`,
-        );
+/**
+ * Ensures imported Antigravitly accounts and system `agy` file-based tokens work seamlessly on
+ * Linux/Android targets (especially when copied from macOS where system `agy` lives in Keychain).
+ */
+function finalizeImportedAntigravitlyAuth(env: HostTransferEnv): void {
+  const agyPluginDir = path.join(env.paseoHome, "plugin-data", "antigravitly");
+  const settingsPath = path.join(agyPluginDir, "settings.json");
+  const settings = readJsonFileSafe(settingsPath);
+  if (settings && typeof settings.gemBinaryPath === "string" && settings.gemBinaryPath.trim()) {
+    const gemPath = settings.gemBinaryPath.trim();
+    if (path.isAbsolute(gemPath) && !fs.existsSync(gemPath)) {
+      settings.gemBinaryPath = "";
+      atomicWriteFile(settingsPath, `${JSON.stringify(settings, null, 2)}\n`, 0o600);
+    }
+  }
+
+  const accountsDir = path.join(agyPluginDir, "accounts");
+  if (!fs.existsSync(accountsDir)) return;
+
+  const accountIds: string[] = [];
+  try {
+    for (const entry of fs.readdirSync(accountsDir)) {
+      if (!isSafeId(entry)) continue;
+      const accDir = path.join(accountsDir, entry);
+      if (!fs.statSync(accDir).isDirectory()) continue;
+      accountIds.push(entry);
+
+      // Keep both primary and -unified OAuth token files populated for AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1.
+      const cliDir = path.join(accDir, "agy-home", ".gemini", "antigravity-cli");
+      const primaryTok = path.join(cliDir, "antigravity-oauth-token");
+      const unifiedTok = path.join(cliDir, "antigravity-oauth-token-unified");
+      const hasPrimary = fs.existsSync(primaryTok) && fs.statSync(primaryTok).size > 0;
+      const hasUnified = fs.existsSync(unifiedTok) && fs.statSync(unifiedTok).size > 0;
+      if (hasPrimary && !hasUnified) {
+        atomicWriteFile(unifiedTok, fs.readFileSync(primaryTok), 0o600);
+      } else if (hasUnified && !hasPrimary) {
+        atomicWriteFile(primaryTok, fs.readFileSync(unifiedTok), 0o600);
       }
     }
+  } catch {
+    return;
+  }
+
+  // On Linux/Android targets, mirror the active account's file OAuth token into system ~/.gemini/antigravity-cli
+  // if system token wasn't exported (e.g. macOS source held system agy auth in Keychain).
+  if (env.platform === "darwin" || env.platform === "win32") return;
+  const sysCliDir = path.join(env.homeDir, ".gemini", "antigravity-cli");
+  const sysPrimary = path.join(sysCliDir, "antigravity-oauth-token");
+  const hasSysToken = fs.existsSync(sysPrimary) && fs.statSync(sysPrimary).size > 0;
+  if (hasSysToken) return;
+
+  const preferredOrder = [
+    typeof settings?.activeAgyAccountId === "string" ? settings.activeAgyAccountId.trim() : "",
+    typeof settings?.defaultAccountId === "string" ? settings.defaultAccountId.trim() : "",
+    ...accountIds,
+  ].filter(Boolean);
+
+  for (const accId of preferredOrder) {
+    if (!isSafeId(accId)) continue;
+    const accAgyHome = path.join(accountsDir, accId, "agy-home");
+    const accCliDir = path.join(accAgyHome, ".gemini", "antigravity-cli");
+    const srcPrimary = path.join(accCliDir, "antigravity-oauth-token");
+    const srcUnified = path.join(accCliDir, "antigravity-oauth-token-unified");
+    const tokPath =
+      fs.existsSync(srcPrimary) && fs.statSync(srcPrimary).size > 0
+        ? srcPrimary
+        : fs.existsSync(srcUnified) && fs.statSync(srcUnified).size > 0
+          ? srcUnified
+          : null;
+    if (!tokPath) continue;
+
+    const tokBytes = fs.readFileSync(tokPath);
+    atomicWriteFile(sysPrimary, tokBytes, 0o600);
+    atomicWriteFile(path.join(sysCliDir, "antigravity-oauth-token-unified"), tokBytes, 0o600);
+
+    const srcUnifiedSess = path.join(accAgyHome, ".gemini", "antigravity-unified-session");
+    if (fs.existsSync(srcUnifiedSess)) {
+      atomicWriteFile(
+        path.join(env.homeDir, ".gemini", "antigravity-unified-session"),
+        fs.readFileSync(srcUnifiedSess),
+        0o600,
+      );
+    }
+    const srcEmailFile = path.join(accAgyHome, ".antigravitly-agy-email.json");
+    if (fs.existsSync(srcEmailFile)) {
+      atomicWriteFile(
+        path.join(agyPluginDir, ".antigravitly-system-agy-email.json"),
+        fs.readFileSync(srcEmailFile),
+        0o600,
+      );
+    }
+    break;
   }
 }
 
@@ -1912,6 +2127,10 @@ export async function importHostBundle(
         const { baseDir, resolvedRel } = resolveLogicalImportPath(file.relPath, env);
         writePortableFile(baseDir, { ...file, relPath: resolvedRel }, env);
       }
+    }
+
+    if (!dryRun) {
+      finalizeImportedAntigravitlyAuth(env);
     }
 
     const fileArr = Array.from(touchedFiles);
@@ -2164,9 +2383,23 @@ export async function importHostBundle(
       }
     }
 
-    // Reload updated/enabled plugins (except syncly itself so we never kill our own RPC!).
+    // Reload updated/enabled plugins AND any enabled plugin whose data/settings/logins were written
+    // (except syncly itself so we never kill our own RPC!).
     if (!dryRun && paseoBin) {
-      for (const pluginId of pluginsUpdated) {
+      const toReload = new Set<string>(pluginsUpdated);
+      if (sectionSet.has("harnessLogins")) toReload.add("antigravitly");
+      if (sectionSet.has("mcps")) toReload.add("mcpsly");
+      if (sectionSet.has("skills")) toReload.add("skillsly");
+      for (const f of bundle.pluginDataFiles ?? []) {
+        const m = /^plugin-data\/([^/]+)\//.exec(f.relPath);
+        if (m?.[1]) toReload.add(m[1]);
+      }
+      for (const f of bundle.pluginSettingsFiles ?? []) {
+        const m = /^plugin-settings\/([^/]+)\//.exec(f.relPath);
+        if (m?.[1]) toReload.add(m[1]);
+      }
+
+      for (const pluginId of toReload) {
         if (pluginId === "syncly") continue;
         const src = bundle.plugins.find((p) => p.id === pluginId);
         if (src?.enabled) {
@@ -2175,6 +2408,19 @@ export async function importHostBundle(
           });
         }
       }
+    }
+  } else if (!dryRun && paseoBin && (sectionSet.has("harnessLogins") || sectionSet.has("mcps") || sectionSet.has("skills"))) {
+    // Even when `plugins` section wasn't selected, reload enabled target plugins whose credentials/state changed.
+    const targetPlugins = await listInstalledPlugins(env);
+    const enabledIds = new Set(targetPlugins.filter((p) => p.enabled).map((p) => p.id));
+    const toReload = new Set<string>();
+    if (sectionSet.has("harnessLogins") && enabledIds.has("antigravitly")) toReload.add("antigravitly");
+    if (sectionSet.has("mcps") && enabledIds.has("mcpsly")) toReload.add("mcpsly");
+    if (sectionSet.has("skills") && enabledIds.has("skillsly")) toReload.add("skillsly");
+    for (const pluginId of toReload) {
+      await env.exec(paseoBin, ["plugin", "reload", pluginId, "--home", env.paseoHome], {
+        timeoutMs: 30_000,
+      });
     }
   }
 

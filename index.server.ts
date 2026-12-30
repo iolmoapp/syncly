@@ -10,6 +10,7 @@ import {
   exportHostBundleRpc,
   exportHostPluginArchiveRpc,
   getDraftRpc,
+  getHostImportStatusRpc,
   getStatusRpc,
   handshakeRpc,
   hostSummaryRpc,
@@ -18,6 +19,7 @@ import {
   pushRpc,
   reportDeviceSnapshotRpc,
   requestDeviceSnapshotsRpc,
+  startHostImportRpc,
   syncStreamSub,
   synclySettings,
   uploadDraftBlobRpc,
@@ -71,6 +73,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(exportHostPluginArchiveRpc, handlers.handleExportHostPluginArchive);
   server.handle(uploadHostPluginArchiveRpc, handlers.handleUploadHostPluginArchive);
   server.handle(importHostBundleRpc, handlers.handleImportHostBundle);
+  server.handle(startHostImportRpc, handlers.handleStartHostImport);
+  server.handle(getHostImportStatusRpc, handlers.handleGetHostImportStatus);
 
   const broadcastHostDraftCleared = async (draftKey: string) => {
     await store.ensureInitialized();

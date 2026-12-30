@@ -2,6 +2,7 @@ import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import os from "node:os";
 import type {
   DeviceSettingsTransfer,
+  HostImportResult,
   SyncedDraftEntry,
   SynclySettings,
   ackDeviceTransferRpc,
@@ -12,6 +13,7 @@ import type {
   exportHostBundleRpc,
   exportHostPluginArchiveRpc,
   getDraftRpc,
+  getHostImportStatusRpc,
   getStatusRpc,
   handshakeRpc,
   hostSummaryRpc,
@@ -20,6 +22,7 @@ import type {
   pushRpc,
   reportDeviceSnapshotRpc,
   requestDeviceSnapshotsRpc,
+  startHostImportRpc,
   uploadDraftBlobRpc,
   uploadHostPluginArchiveRpc,
 } from "../shared/contracts.ts";
@@ -586,6 +589,26 @@ export function createSynclyHandlers(
     return stageUploadedPluginArchive(buildHostTransferEnv(), input);
   }
 
+  const importJobs = new Map<
+    string,
+    {
+      status: "running" | "done" | "error";
+      progress?: string;
+      result?: HostImportResult;
+      error?: string;
+      updatedAt: number;
+    }
+  >();
+
+  function pruneImportJobs(): void {
+    const cutoff = Date.now() - 30 * 60_000;
+    for (const [id, job] of importJobs) {
+      if (job.updatedAt < cutoff && job.status !== "running") {
+        importJobs.delete(id);
+      }
+    }
+  }
+
   async function handleImportHostBundle(
     input: RpcInput<typeof importHostBundleRpc>,
   ): Promise<RpcOutput<typeof importHostBundleRpc>> {
@@ -599,6 +622,65 @@ export function createSynclyHandlers(
       );
     }
     return res;
+  }
+
+  async function handleStartHostImport(
+    input: RpcInput<typeof startHostImportRpc>,
+  ): Promise<RpcOutput<typeof startHostImportRpc>> {
+    await store.ensureInitialized();
+    pruneImportJobs();
+    const env = buildHostTransferEnv();
+    const job: {
+      status: "running" | "done" | "error";
+      progress?: string;
+      result?: HostImportResult;
+      error?: string;
+      updatedAt: number;
+    } = {
+      status: "running",
+      progress: `Applying settings & plugins on ${env.hostname}…`,
+      updatedAt: Date.now(),
+    };
+    importJobs.set(input.transferId, job);
+
+    // Run outside the 30s RPC window so multi-plugin installs on mobile/remote hosts never time out.
+    void importHostBundle(env, input)
+      .then((res) => {
+        if (!input.dryRun) {
+          store.recordEvent(
+            "host_settings_copy",
+            input.bundle.sourceHostname || input.bundle.sourceServerId,
+            `Pasted ${formatHostSectionLabels(input.bundle.sections)} from ${input.bundle.sourceHostname} (+${res.pluginsInstalled.length} installed, -${res.pluginsUninstalled.length} uninstalled)`,
+          );
+        }
+        job.status = "done";
+        job.result = res;
+        job.progress = "Done";
+        job.updatedAt = Date.now();
+      })
+      .catch((err) => {
+        job.status = "error";
+        job.error = err instanceof Error ? err.message : String(err);
+        job.updatedAt = Date.now();
+      });
+
+    return { accepted: true, transferId: input.transferId };
+  }
+
+  async function handleGetHostImportStatus(
+    input: RpcInput<typeof getHostImportStatusRpc>,
+  ): Promise<RpcOutput<typeof getHostImportStatusRpc>> {
+    pruneImportJobs();
+    const job = importJobs.get(input.transferId);
+    if (!job) {
+      return { status: "not_found" };
+    }
+    return {
+      status: job.status,
+      progress: job.progress,
+      result: job.result,
+      error: job.error,
+    };
   }
 
   return {
@@ -620,5 +702,7 @@ export function createSynclyHandlers(
     handleExportHostPluginArchive,
     handleUploadHostPluginArchive,
     handleImportHostBundle,
+    handleStartHostImport,
+    handleGetHostImportStatus,
   };
 }

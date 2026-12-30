@@ -507,33 +507,59 @@ export const uploadHostPluginArchiveRpc = defineRpc({
   }),
 });
 
+export const hostImportInputSchema = z.object({
+  transferId: safeIdSchema,
+  bundle: hostExportBundleSchema,
+  uninstallExtraPlugins: z.boolean().default(true),
+  overwriteLocalPlugins: z.boolean().default(true),
+  dryRun: z.boolean().default(false),
+});
+
+export const hostImportResultSchema = z.object({
+  ok: z.boolean(),
+  targetHostname: z.string(),
+  targetServerId: z.string(),
+  dryRun: z.boolean(),
+  appliedSections: z.array(hostSettingsSectionSchema),
+  pluginsInstalled: z.array(z.string()),
+  pluginsUpdated: z.array(z.string()),
+  pluginsUninstalled: z.array(z.string()),
+  pluginsSkipped: z.array(z.string()),
+  pluginsFailed: z.array(z.object({ id: z.string(), error: z.string() })),
+  loginsApplied: z.array(z.string()),
+  loginsSkipped: z.array(z.string()),
+  missingClis: z.array(z.string()),
+  warnings: z.array(z.string()),
+  backupPath: z.string().nullable(),
+  reloaded: z.boolean(),
+});
+
 export const importHostBundleRpc = defineRpc({
   name: "syncly.host.import_bundle",
-  input: z.object({
-    transferId: safeIdSchema,
-    bundle: hostExportBundleSchema,
-    uninstallExtraPlugins: z.boolean().default(true),
-    overwriteLocalPlugins: z.boolean().default(true),
-    dryRun: z.boolean().default(false),
-  }),
+  input: hostImportInputSchema,
+  output: hostImportResultSchema,
+});
+
+export const startHostImportRpc = defineRpc({
+  name: "syncly.host.import_start",
+  input: hostImportInputSchema,
   output: z.object({
-    ok: z.boolean(),
-    targetHostname: z.string(),
-    targetServerId: z.string(),
-    dryRun: z.boolean(),
-    appliedSections: z.array(hostSettingsSectionSchema),
-    pluginsInstalled: z.array(z.string()),
-    pluginsUpdated: z.array(z.string()),
-    pluginsUninstalled: z.array(z.string()),
-    pluginsSkipped: z.array(z.string()),
-    pluginsFailed: z.array(z.object({ id: z.string(), error: z.string() })),
-    loginsApplied: z.array(z.string()),
-    loginsSkipped: z.array(z.string()),
-    missingClis: z.array(z.string()),
-    warnings: z.array(z.string()),
-    backupPath: z.string().nullable(),
-    reloaded: z.boolean(),
+    accepted: z.boolean(),
+    transferId: z.string(),
   }),
 });
 
-export type HostImportResult = z.infer<typeof importHostBundleRpc.output>;
+export const getHostImportStatusRpc = defineRpc({
+  name: "syncly.host.import_status",
+  input: z.object({
+    transferId: safeIdSchema,
+  }),
+  output: z.object({
+    status: z.enum(["running", "done", "error", "not_found"]),
+    progress: z.string().optional(),
+    result: hostImportResultSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export type HostImportResult = z.infer<typeof hostImportResultSchema>;

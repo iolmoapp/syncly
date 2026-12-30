@@ -933,3 +933,166 @@ test("host-transfer: marketplace plugins (git & npm, incl. sources.json fallback
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("host-transfer: macOS ~/.paseo -> Android Paseolly separate paseo-home remaps Antigravitly sessionDir, mirrors active agy token to system home, and reloads antigravitly", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "syncly-paseolly-transfer-"));
+  try {
+    const srcHome = path.join(root, "Users", "olmo");
+    const srcPaseo = path.join(srcHome, ".paseo");
+    const dstHome = path.join(root, "data", "user", "0", "com.paseolly.app", "files", "paseo-user-home");
+    const dstPaseo = path.join(root, "data", "user", "0", "com.paseolly.app", "files", "paseo-home");
+
+    writeFile(path.join(srcPaseo, "config.json"), JSON.stringify({ version: 1, pluginsEnabled: true }));
+    writeFile(
+      path.join(srcPaseo, "plugin-data", "antigravitly", "settings.json"),
+      JSON.stringify({
+        gemBinaryPath: `${srcHome}/.local/bin/gem`,
+        defaultAccountId: "acc_main",
+        activeAgyAccountId: "acc_main",
+      }),
+    );
+    writeFile(
+      path.join(srcPaseo, "plugin-data", "antigravitly", "accounts", "acc_main", "account.json"),
+      JSON.stringify({
+        id: "acc_main",
+        email: "user@example.com",
+        sessionDir: `${srcPaseo}/plugin-data/antigravitly/accounts/acc_main/session-1234`,
+      }),
+    );
+    writeFile(
+      path.join(
+        srcPaseo,
+        "plugin-data",
+        "antigravitly",
+        "accounts",
+        "acc_main",
+        "session-1234",
+        "cookie.txt",
+      ),
+      "__Secure-1PSID=abc",
+    );
+    // Simulate macOS where system agy token lives in Keychain (no file in srcHome/.gemini/antigravity-cli),
+    // while isolated Antigravitly account has file token.
+    writeFile(
+      path.join(
+        srcPaseo,
+        "plugin-data",
+        "antigravitly",
+        "accounts",
+        "acc_main",
+        "agy-home",
+        ".gemini",
+        "antigravity-cli",
+        "antigravity-oauth-token",
+      ),
+      "oauth_tok_main",
+    );
+    writeFile(
+      path.join(
+        srcPaseo,
+        "plugin-data",
+        "antigravitly",
+        "accounts",
+        "acc_main",
+        "agy-home",
+        ".antigravitly-agy-email.json",
+      ),
+      JSON.stringify({ email: "user@example.com" }),
+    );
+
+    const reloadedPlugins: string[] = [];
+    const srcEnv: HostTransferEnv = {
+      serverId: "srv_mac",
+      hostname: "MacBook",
+      platform: "darwin",
+      arch: "arm64",
+      homeDir: srcHome,
+      paseoHome: srcPaseo,
+      exec: async () => ({ stdout: "[]", stderr: "", exitCode: 0 }),
+    };
+    const dstEnv: HostTransferEnv = {
+      serverId: "srv_poco",
+      hostname: "POCO F7",
+      platform: "android",
+      arch: "arm64",
+      homeDir: dstHome,
+      paseoHome: dstPaseo,
+      exec: async (_file, args) => {
+        if (args[0] === "plugin" && args[1] === "ls") {
+          return {
+            stdout: JSON.stringify([
+              { id: "antigravitly", path: path.join(dstPaseo, "antigravitly"), enabled: true, required: false },
+            ]),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        if (args[0] === "plugin" && args[1] === "reload") {
+          reloadedPlugins.push(args[2]!);
+        }
+        return { stdout: "{}", stderr: "", exitCode: 0 };
+      },
+    };
+
+    const exported = await exportHostBundle(srcEnv, {
+      sections: ["harnessLogins"],
+      includeLocalPluginArchives: false,
+    });
+    const imp = await importHostBundle(dstEnv, {
+      transferId: "paseolly_auth_1",
+      bundle: exported.bundle,
+      uninstallExtraPlugins: false,
+      overwriteLocalPlugins: false,
+      dryRun: false,
+    });
+
+    assert.equal(imp.ok, true);
+    const dstAcc = JSON.parse(
+      fs.readFileSync(
+        path.join(dstPaseo, "plugin-data", "antigravitly", "accounts", "acc_main", "account.json"),
+        "utf8",
+      ),
+    ) as { sessionDir: string };
+    assert.equal(
+      dstAcc.sessionDir,
+      `${dstPaseo}/plugin-data/antigravitly/accounts/acc_main/session-1234`,
+    );
+
+    const dstSettings = JSON.parse(
+      fs.readFileSync(path.join(dstPaseo, "plugin-data", "antigravitly", "settings.json"), "utf8"),
+    ) as { gemBinaryPath: string };
+    assert.equal(dstSettings.gemBinaryPath, "");
+
+    assert.equal(
+      fs.readFileSync(path.join(dstHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "utf8"),
+      "oauth_tok_main",
+    );
+    assert.equal(
+      fs.readFileSync(
+        path.join(dstHome, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"),
+        "utf8",
+      ),
+      "oauth_tok_main",
+    );
+    assert.equal(
+      fs.readFileSync(
+        path.join(
+          dstPaseo,
+          "plugin-data",
+          "antigravitly",
+          "accounts",
+          "acc_main",
+          "agy-home",
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token-unified",
+        ),
+        "utf8",
+      ),
+      "oauth_tok_main",
+    );
+    assert.ok(reloadedPlugins.includes("antigravitly"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

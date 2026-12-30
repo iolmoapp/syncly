@@ -5,8 +5,10 @@ import {
   type HostSummary,
   exportHostBundleRpc,
   exportHostPluginArchiveRpc,
+  getHostImportStatusRpc,
   hostSummaryRpc,
   importHostBundleRpc,
+  startHostImportRpc,
   uploadHostPluginArchiveRpc,
 } from "../shared/contracts";
 import type { HostSettingsSectionId } from "../shared/host-settings";
@@ -298,13 +300,56 @@ export async function copyHostSettingsAcrossHosts(
     );
 
     try {
-      const res = await t.entry.client.rpc(importHostBundleRpc, {
+      const importPayload = {
         transferId,
         bundle: exported.bundle,
         uninstallExtraPlugins: input.uninstallExtraPlugins,
         overwriteLocalPlugins: input.overwriteLocalPlugins,
         dryRun,
-      });
+      };
+      let res: HostImportResult;
+      if (dryRun) {
+        res = await t.entry.client.rpc(importHostBundleRpc, importPayload);
+      } else {
+        // Prefer async start + status polling so multi-plugin installs never hit Paseo's 30s RPC timeout.
+        let startedAsync = false;
+        try {
+          const started = await t.entry.client.rpc(startHostImportRpc, importPayload);
+          startedAsync = Boolean(started.accepted);
+        } catch (startErr) {
+          const msg = startErr instanceof Error ? startErr.message : String(startErr);
+          if (!/unknown|not found|unhandled|method|does not contribute/i.test(msg)) {
+            throw startErr;
+          }
+        }
+        if (startedAsync) {
+          const deadline = Date.now() + 6 * 60_000;
+          let resolved: HostImportResult | null = null;
+          while (Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 1_500));
+            const st = await t.entry.client.rpc(getHostImportStatusRpc, { transferId });
+            if (st.progress) {
+              input.onProgress?.(`${st.progress} (${i + 1}/${targets.length})`);
+            }
+            if (st.status === "done" && st.result) {
+              resolved = st.result;
+              break;
+            }
+            if (st.status === "error") {
+              throw new Error(st.error || "Host import failed.");
+            }
+            if (st.status === "not_found") {
+              throw new Error("Host import job disappeared (target Syncly may have reloaded).");
+            }
+          }
+          if (!resolved) {
+            throw new Error("Timed out waiting for host import to finish.");
+          }
+          res = resolved;
+        } else {
+          res = await t.entry.client.rpc(importHostBundleRpc, importPayload);
+        }
+      }
       const extraWarns = uploadedErrors.get(t.id);
       if (extraWarns && extraWarns.length > 0) {
         res.warnings = [...extraWarns, ...res.warnings];

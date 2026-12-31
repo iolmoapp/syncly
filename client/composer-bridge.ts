@@ -98,7 +98,8 @@ interface GlobalComposerObserverState {
   readonly recentMessageInputProps: Map<string, Record<string, unknown>>;
 }
 
-const OBSERVER_STATE_KEY = Symbol.for("syncly.composerObserver.v5");
+const OBSERVER_STATE_KEY = Symbol.for("syncly.composerObserver.v6");
+const PREV_OBSERVER_STATE_KEYS = [Symbol.for("syncly.composerObserver.v5")] as const;
 const MAX_RECENT_PROPS_CACHE = 64;
 
 function rememberRecentProps(
@@ -364,6 +365,29 @@ export class ComposerBridge {
         recentComposerProps: new Map(),
         recentMessageInputProps: new Map(),
       };
+
+      // Migrate observers & cached composer props from any older Syncly observer (which may have
+      // been amputated by a legacy Forkly wrapper) without rewinding jsx-runtime.
+      for (const prevKey of PREV_OBSERVER_STATE_KEYS) {
+        const prev = runtime[prevKey] as GlobalComposerObserverState | undefined;
+        if (!prev) continue;
+        if (prev.recentComposerProps) {
+          for (const [k, v] of prev.recentComposerProps) {
+            rememberRecentProps(nextState.recentComposerProps, k, v);
+          }
+        }
+        if (prev.recentMessageInputProps) {
+          for (const [k, v] of prev.recentMessageInputProps) {
+            rememberRecentProps(nextState.recentMessageInputProps, k, v);
+          }
+        }
+        if (prev.observers) {
+          for (const obs of prev.observers) {
+            nextState.observers.add(obs);
+          }
+          prev.observers.clear();
+        }
+      }
 
       const dispatch = (props: unknown) => {
         if (!props || typeof props !== "object") return;

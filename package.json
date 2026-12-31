@@ -1,7 +1,7 @@
 {
   "name": "syncly",
   "private": true,
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Real-time two-way sync for session inputs, attachments, and plugin settings across your Paseo host and connected devices, plus one-click manual copy & paste for device preferences and full host setups.",
   "license": "MIT",
   "repository": {
